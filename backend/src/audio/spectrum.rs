@@ -29,7 +29,7 @@ pub fn compute_spectrum_from_samples(
     let start_sample = start_frame * channels;
 
     let mut window = vec![0.0f32; FFT_SIZE];
-    for i in 0..FFT_SIZE {
+    for (i, slot) in window.iter_mut().enumerate().take(FFT_SIZE) {
         let base = start_sample + i * channels;
         if base + channels <= samples.len() {
             let mut sum = 0.0f32;
@@ -38,7 +38,7 @@ pub fn compute_spectrum_from_samples(
             }
             let sample = sum / channels as f32;
             let hann = 0.5 * (1.0 - (2.0 * PI * i as f32 / FFT_SIZE as f32).cos());
-            window[i] = sample * hann;
+            *slot = sample * hann;
         }
     }
 
