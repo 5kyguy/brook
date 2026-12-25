@@ -1,15 +1,8 @@
 import type { Track } from "../types";
 import { applyTrackCovers, COVER_PLACEHOLDER } from "./cover-art";
-import { formatDuration, trackArtist, trackLabel } from "./dom";
-import { SVG_HEART, SVG_HEART_FILLED, SVG_MENU } from "./icons";
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+import { escapeHtml, formatDuration, isActivationKey, trackArtist, trackLabel } from "./dom";
+import { SVG_HEART, SVG_HEART_FILLED, SVG_LIST_PLUS, SVG_REMOVE } from "./icons";
+import { renderListState } from "./states";
 
 function heartIcon(filled: boolean, size = 20): string {
   return filled ? SVG_HEART_FILLED(size) : SVG_HEART(size);
@@ -27,6 +20,23 @@ export interface TrackListOptions extends TrackListActions {
   showRemoveAction?: boolean;
   playingTrackId?: string | null;
   emptyMessage?: string;
+}
+
+/** Accessible name for a whole row: what Enter/Space on it will play. */
+export function trackRowLabel(track: Track): string {
+  return `Play ${trackLabel(track)} by ${trackArtist(track)}`;
+}
+
+/** Apply row semantics to a recycled or freshly rendered `.track-item`. */
+export function applyTrackRowA11y(row: HTMLElement, track: Track): void {
+  row.tabIndex = 0;
+  row.setAttribute("role", "listitem");
+  row.setAttribute("aria-label", trackRowLabel(track));
+}
+
+/** Enter/Space on a focused row (not on a button inside it) plays it. */
+export function isRowActivation(event: KeyboardEvent, row: HTMLElement): boolean {
+  return event.target === row && isActivationKey(event);
 }
 
 function trackItemClassName(track: Track, options: TrackListOptions): string {
@@ -49,7 +59,7 @@ export function createTrackItemInnerHTML(
   const inlineLike =
     options.showInlineLike !== false
       ? `<div class="track-item-inline-like">
-        <button type="button" class="like-btn track-row-like-btn${track.isFavorite ? " active" : ""}" title="${track.isFavorite ? "Unlike" : "Like"}">
+        <button type="button" class="like-btn track-row-like-btn${track.isFavorite ? " active" : ""}" title="${track.isFavorite ? "Remove from Favorites" : "Save to Favorites"}" aria-label="${track.isFavorite ? "Remove" : "Save"} ${title} ${track.isFavorite ? "from" : "to"} Favorites" aria-pressed="${track.isFavorite ? "true" : "false"}">
           ${heartIcon(track.isFavorite)}
         </button>
       </div>`
@@ -57,8 +67,10 @@ export function createTrackItemInnerHTML(
 
   const removeBtn =
     options.showRemoveAction && options.onRemoveFromPlaylist
-      ? `<button type="button" class="playlist-remove-btn track-menu-btn" title="Remove from playlist">${SVG_MENU(20)}</button>`
-      : `<button type="button" class="track-menu-btn" title="More options">${SVG_MENU(20)}</button>`;
+      ? `<button type="button" class="playlist-remove-btn track-menu-btn" title="Remove from playlist" aria-label="Remove ${title} from playlist">${SVG_REMOVE(20)}</button>`
+      : options.onAddToPlaylist
+        ? `<button type="button" class="track-menu-btn" title="Add to playlist" aria-label="Add ${title} to playlist">${SVG_LIST_PLUS(20)}</button>`
+        : "";
 
   return `
       <div class="track-item-info">
@@ -87,7 +99,10 @@ function createTrackItemHTML(
   return `
     <div class="${trackItemClassName(track, options)}"
          data-track-id="${escapeHtml(track.id)}"
-         data-type="track">
+         data-type="track"
+         role="listitem"
+         tabindex="0"
+         aria-label="${escapeHtml(trackRowLabel(track))}">
       ${createTrackItemInnerHTML(track, options)}
     </div>
   `;
@@ -123,6 +138,12 @@ function wireTrackRows(
         void options.onAddToPlaylist(track);
         return;
       }
+      options.onPlay(track, queueTracks);
+    });
+
+    row.addEventListener("keydown", (event) => {
+      if (!isRowActivation(event, row)) return;
+      event.preventDefault();
       options.onPlay(track, queueTracks);
     });
   }
@@ -178,9 +199,10 @@ export function renderTrackList(
 ): void {
   container.classList.remove("card-grid");
   container.classList.add("track-list");
+  container.setAttribute("role", "list");
 
   if (tracks.length === 0) {
-    container.innerHTML = `<p class="placeholder-text">${options.emptyMessage ?? "No tracks to show."}</p>`;
+    renderListState(container, { kind: "empty", message: options.emptyMessage ?? "No tracks to show." });
     return;
   }
 

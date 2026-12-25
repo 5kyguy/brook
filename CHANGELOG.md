@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Accessibility
+
+- Track rows, playlist cards, favorites cards, queue rows, and the track context menu work from the keyboard with Enter, Space, and arrow keys
+- Space only plays or pauses when focus is not on a field, button, link, or other control
+- The seek and volume bars are sliders for screen readers and take arrow, Page Up/Down, Home, and End keys
+- Dialogs are announced as dialogs, keep focus inside while open, and return focus when they close; Escape closes the top one first, so the queue closes before the fullscreen player
+- The fullscreen player opens from a real button on the cover
+- Toggle buttons report whether they are on, icon-only buttons have names, and the lyrics panel has a close button
+- With reduced motion on, animations and transitions stop and the visualizer stops drawing
+- Form field edges, the scrollbar on hover, and error text meet contrast minimums
+
+### Library
+
+- The scan status shows on the library page, not only inside the local files panel, and is announced
+- Empty library, no matches, and load errors show different messages, and errors have a Retry button
+- Failed playlist changes (create, rename, delete, add, remove, smart playlist save) show an error instead of failing silently
+- Row buttons say what they do: add to playlist, or remove from playlist with a remove icon
+- Smart playlist yes/no rules read Yes and No instead of true and false
+- Playlist names are always shown as text in the add-to-playlist picker
+- Long sessions no longer keep every cover image in memory
+- Most played tracks on the stats page show their play counts
+- Toasts have a background, and repeat-one shows its badge in the fullscreen player
+
 ## 0.1.4
 
 ### Install

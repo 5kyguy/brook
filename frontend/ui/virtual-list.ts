@@ -1,7 +1,8 @@
 import { getTracksCount, getTracksPage } from "../api/library";
 import type { Track, TrackFilter } from "../types";
 import { applyTrackCovers } from "./cover-art";
-import { createTrackItemInnerHTML } from "./track-list";
+import { hasActiveFilter, renderListState, type ListState } from "./states";
+import { applyTrackRowA11y, createTrackItemInnerHTML, isRowActivation } from "./track-list";
 
 /**
  * Page size used both for backend fetches and for the on-demand page cache.
@@ -28,6 +29,8 @@ export interface VirtualListOptions extends VirtualListActions {
   getPlayingTrackId: () => string | null;
   getFilter: () => TrackFilter | undefined;
   emptyMessage?: string;
+  /** Shown instead of `emptyMessage` when filters are active and match nothing. */
+  noMatchMessage?: string;
 }
 
 /**
@@ -99,16 +102,25 @@ export class VirtualTrackList {
     this.measured = false;
     for (const row of this.pool) row.remove();
     this.pool.length = 0;
+    // Drop an empty/error message left by the previous reset.
+    this.listEl.querySelectorAll(":scope > .list-state").forEach((node) => node.remove());
 
+    const filter = this.options.getFilter();
     try {
-      this.totalCount = await getTracksCount(this.options.getFilter());
-    } catch {
+      this.totalCount = await getTracksCount(filter);
+    } catch (error) {
       this.totalCount = 0;
+      this.showState({ kind: "error", error, fallback: "Could not load your tracks." });
+      return;
     }
 
     this.mountSpacers();
     if (this.totalCount === 0) {
-      this.showEmpty();
+      this.showState(
+        hasActiveFilter(filter)
+          ? { kind: "no-match", message: this.options.noMatchMessage ?? "No tracks match these filters." }
+          : { kind: "empty", message: this.options.emptyMessage ?? "No tracks to show." },
+      );
       return;
     }
     this.scrollRoot.scrollTop = 0;
@@ -120,19 +132,21 @@ export class VirtualTrackList {
     if (!this.bottomSpacer.isConnected) this.listEl.appendChild(this.bottomSpacer);
   }
 
-  private showEmpty(): void {
+  private showState(state: ListState): void {
     this.empty = true;
     this.topSpacer.style.height = "0px";
     this.bottomSpacer.style.height = "0px";
     for (const row of this.pool) row.remove();
     this.pool.length = 0;
-    this.listEl.innerHTML = `<p class="placeholder-text">${this.options.emptyMessage ?? "No tracks to show."}</p>`;
+    renderListState(this.listEl, state, state.kind === "error" ? () => void this.reset() : undefined);
   }
 
   attach(): void {
     this.scrollRoot.addEventListener("scroll", this.scrollHandler, { passive: true });
     if (!this.delegated) {
+      this.listEl.setAttribute("role", "list");
       this.listEl.addEventListener("click", (event) => this.handleClick(event));
+      this.listEl.addEventListener("keydown", (event) => this.handleKeydown(event));
       this.delegated = true;
     }
   }
@@ -175,6 +189,15 @@ export class VirtualTrackList {
       this.options.onAddToPlaylist(track);
       return;
     }
+    this.options.onPlay(track, this.visibleTracks);
+  }
+
+  private handleKeydown(event: KeyboardEvent): void {
+    const row = (event.target as HTMLElement | null)?.closest<HTMLElement>(".track-item");
+    if (!row || !isRowActivation(event, row)) return;
+    const track = row.dataset.trackId ? this.idIndex.get(row.dataset.trackId) : undefined;
+    if (!track) return;
+    event.preventDefault();
     this.options.onPlay(track, this.visibleTracks);
   }
 
@@ -286,6 +309,7 @@ export class VirtualTrackList {
           row.className = `track-item${playingTrackId === track.id ? " playing" : ""}${showLike ? " track-item--inline-like" : ""}`;
           row.setAttribute("data-track-id", track.id);
           row.setAttribute("data-type", "track");
+          applyTrackRowA11y(row, track);
           row.innerHTML = createTrackItemInnerHTML(track, {
             onPlay: this.options.onPlay,
             onToggleFavorite: this.options.onToggleFavorite,
@@ -308,6 +332,9 @@ export class VirtualTrackList {
         if (this.slotIndex.get(slot) !== -1) {
           row.className = "track-item track-item--placeholder";
           row.removeAttribute("data-track-id");
+          row.removeAttribute("tabindex");
+          row.removeAttribute("role");
+          row.removeAttribute("aria-label");
           row.innerHTML = "";
           this.slotIndex.set(slot, -1);
           changedRows.push(row);

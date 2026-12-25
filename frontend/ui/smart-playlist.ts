@@ -1,5 +1,7 @@
 import * as api from "../api";
 import type { SmartPlaylistConfig, SmartPlaylistRule } from "../types";
+import { errorMessage, showToast } from "./dom";
+import { closeModal, openModal } from "./modal";
 
 /** A field a smart playlist rule can target. `type` drives the value input. */
 interface FieldDef {
@@ -35,6 +37,16 @@ const OP_LABELS: Record<string, string> = {
   never: "never",
 };
 
+/** Labels for the stored `"true"`/`"false"` values of a yes/no rule. */
+export const BOOL_VALUE_LABELS: Record<"true" | "false", string> = {
+  true: "Yes",
+  false: "No",
+};
+
+export function boolValueLabel(value: string): string {
+  return value === "false" ? BOOL_VALUE_LABELS.false : BOOL_VALUE_LABELS.true;
+}
+
 function fieldKeys(): string[] {
   return Object.keys(FIELDS);
 }
@@ -53,6 +65,7 @@ function renderRuleRow(
 
   const fieldSelect = document.createElement("select");
   fieldSelect.className = "smart-playlist-rule-field";
+  fieldSelect.setAttribute("aria-label", "Rule field");
   for (const key of fieldKeys()) {
     const opt = document.createElement("option");
     opt.value = key;
@@ -63,6 +76,7 @@ function renderRuleRow(
 
   const opSelect = document.createElement("select");
   opSelect.className = "smart-playlist-rule-op";
+  opSelect.setAttribute("aria-label", "Rule condition");
 
   const valueBox = document.createElement("div");
   valueBox.className = "smart-playlist-rule-value-box";
@@ -71,6 +85,7 @@ function renderRuleRow(
   removeBtn.type = "button";
   removeBtn.className = "btn-secondary smart-playlist-rule-remove";
   removeBtn.textContent = "Remove";
+  removeBtn.setAttribute("aria-label", "Remove rule");
   removeBtn.addEventListener("click", () => {
     row.remove();
   });
@@ -99,10 +114,11 @@ function renderRuleRow(
     if (def.type === "bool") {
       const sel = document.createElement("select");
       sel.className = "smart-playlist-rule-value";
-      for (const v of ["true", "false"]) {
+      sel.setAttribute("aria-label", `${def.label} value`);
+      for (const v of ["true", "false"] as const) {
         const opt = document.createElement("option");
         opt.value = v;
-        opt.textContent = v;
+        opt.textContent = BOOL_VALUE_LABELS[v];
         sel.appendChild(opt);
       }
       sel.value = rule.value === "false" ? "false" : "true";
@@ -119,6 +135,7 @@ function renderRuleRow(
     }
     input.value = rule.value;
     input.placeholder = def.type === "lastPlayed" ? "days" : "";
+    input.setAttribute("aria-label", def.type === "lastPlayed" ? "Number of days" : `${def.label} value`);
     valueBox.appendChild(input);
   };
 
@@ -208,8 +225,7 @@ export function openSmartPlaylistModal(options: OpenSmartPlaylistModalOptions = 
   sortOrderSelect.value = config.sortOrder ?? "asc";
   limitInput.value = config.limit != null ? String(config.limit) : "";
 
-  modal.classList.add("active");
-  nameInput.focus();
+  openModal(modal, { initialFocus: nameInput });
 }
 
 function emptyRule(): SmartPlaylistRule {
@@ -247,7 +263,7 @@ export function wireSmartPlaylistModal(
 
   let saving = false;
   const close = () => {
-    modal.classList.remove("active");
+    closeModal(modal);
     delete modal.dataset.playlistId;
     delete modal.dataset.openAfterSave;
   };
@@ -277,6 +293,9 @@ export function wireSmartPlaylistModal(
             : await api.playlists.createSmartPlaylist(name, config);
         close();
         onSaved({ playlistId: playlist.id, openAfterSave });
+      } catch (error) {
+        console.error(error);
+        showToast(errorMessage(error, "Could not save the smart playlist."), 5000, "error");
       } finally {
         saving = false;
         saveBtn.removeAttribute("disabled");

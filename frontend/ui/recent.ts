@@ -1,5 +1,6 @@
 import * as api from "../api";
 import type { Track } from "../types";
+import { renderListState } from "./states";
 import { renderTrackList } from "./track-list";
 
 export interface RecentPage {
@@ -19,7 +20,17 @@ export function initRecentPage(
   const listEl = container;
 
   async function refresh() {
-    const tracks = await api.stats.getRecentTracks(50);
+    let tracks: Track[];
+    try {
+      tracks = await api.stats.getRecentTracks(50);
+    } catch (error) {
+      renderListState(
+        listEl,
+        { kind: "error", error, fallback: "Could not load recently played tracks." },
+        () => void refresh(),
+      );
+      return;
+    }
     renderTrackList(listEl, tracks, {
       onPlay,
       onToggleFavorite,

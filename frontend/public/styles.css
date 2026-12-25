@@ -149,6 +149,12 @@
     --cover-radius: var(--radius-sm);
     --color-danger: #c73838;
     --color-danger-hover: #d25e5e;
+
+    /* Critical text on the dark base: #c73838 is 3.8:1 on #0a0a0a, below the
+       4.5:1 text minimum. The fixture's dark-text variant passes (4.56:1 on
+       #1a1a1a, higher on darker surfaces). Use --color-danger for fills and
+       borders, --color-danger-text for words. */
+    --color-danger-text: #d25e5e;
     --color-success: #ededed;
     --color-success-hover: #a3a3a3;
     --color-warning: #e07924;
@@ -360,7 +366,10 @@ textarea {
     font-size: inherit;
     color: inherit;
     background: none;
-    border: 1px solid var(--border);
+
+    /* Control edges need 3:1. --border (#404040) is 1.9:1 on #0a0a0a;
+       --boundary (#737373) is 4.2:1. */
+    border: 1px solid var(--boundary);
     border-radius: var(--radius-sm);
     padding: var(--space-2) var(--space-3);
     outline: none;
@@ -1132,7 +1141,7 @@ ul {
     width: 100%;
     padding: 0.75rem 2.5rem;
     background-color: var(--input);
-    border: 1px solid var(--border);
+    border: 1px solid var(--boundary);
     border-radius: var(--radius);
     color: var(--foreground);
     transition:
@@ -2518,7 +2527,7 @@ input[type='search']::-webkit-search-cancel-button {
 .setting-item input[type='number'] {
     background-color: var(--input);
     color: var(--foreground);
-    border: 1px solid var(--border);
+    border: 1px solid var(--boundary);
     border-radius: var(--radius);
     padding: 0.5rem;
     appearance: auto; /* Force native dropdown for Tesla/Mobile */
@@ -2559,7 +2568,7 @@ input[type='search']::-webkit-search-cancel-button {
     max-width: 400px;
     padding: 0.5rem;
     background-color: var(--input);
-    border: 1px solid var(--border);
+    border: 1px solid var(--boundary);
     border-radius: var(--radius);
     color: var(--foreground);
     font-size: 0.9rem;
@@ -2832,6 +2841,23 @@ input:checked + .slider::before {
     position: absolute;
     font-size: 0.5rem;
     font-weight: bold;
+}
+
+/* The fullscreen repeat button toggled .repeat-one but had no badge rule,
+   so repeat-one looked the same as repeat-all there. */
+#fs-repeat-btn {
+    position: relative;
+}
+
+#fs-repeat-btn.repeat-one::after {
+    content: '1';
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    font-size: 0.6rem;
+    font-weight: 700;
+    line-height: 1;
+    pointer-events: none;
 }
 
 .player-controls .buttons .play-pause-btn {
@@ -6410,8 +6436,10 @@ body:has(#side-panel.active) #close-fullscreen-cover-btn {
     border: 2px solid var(--background);
 }
 
+/* Hover used to go darker (--input, #1a1a1a) than the resting thumb, so the
+   thumb faded out under the pointer. Brighten it instead. */
 ::-webkit-scrollbar-thumb:hover {
-    background: var(--input);
+    background: var(--boundary);
 }
 
 /* Selection */
@@ -7931,7 +7959,11 @@ body:has(#side-panel.active) #close-fullscreen-cover-btn {
     z-index: var(--z-toast);
     padding: 0.65rem 1rem;
     border-radius: var(--radius);
-    background: var(--popover);
+
+    /* --popover was never defined, so the toast had no background. Use the
+       raised surface with a hairline, like other floating panels. */
+    background: var(--secondary);
+    border: 1px solid var(--border);
     color: var(--foreground);
     box-shadow: var(--shadow-lg);
     opacity: 0;
@@ -8093,4 +8125,110 @@ body:has(#side-panel.active) #close-fullscreen-cover-btn {
 
 .smart-playlist-badge {
     background: var(--highlight);
+}
+
+/* Accessibility: keyboard focus, states, and reduced motion */
+
+/* The now-playing cover is a real button that opens the fullscreen player. */
+.now-playing-cover-btn {
+    display: flex;
+    flex-shrink: 0;
+    border-radius: var(--radius-sm);
+}
+
+.now-playing-cover-btn:disabled {
+    cursor: default;
+    opacity: 1;
+}
+
+.now-playing-cover-btn:disabled .cover:hover {
+    transform: none;
+}
+
+/* Picker rows are buttons now; keep the old list look. */
+button.modal-option {
+    width: 100%;
+    text-align: left;
+    color: var(--foreground);
+}
+
+.modal-option.create-new-option span {
+    font-weight: 600;
+    color: var(--primary);
+}
+
+/* Row and card actions that only showed on hover also show on keyboard focus. */
+.track-item:focus-within .track-menu-btn,
+.track-item:focus-within .like-btn,
+.queue-track-item:focus-within .queue-remove-btn {
+    opacity: 1;
+}
+
+.track-item:focus-visible,
+.queue-track-item:focus-visible,
+.library-liked-grid-item:focus-visible,
+.card:focus-visible,
+#context-menu li:focus-visible {
+    outline: 2px solid var(--accent-border);
+    outline-offset: -2px;
+}
+
+#context-menu li:focus-visible {
+    background-color: var(--secondary);
+}
+
+.progress-bar:focus-visible,
+.volume-bar:focus-visible {
+    outline: 2px solid var(--accent-border);
+    outline-offset: 4px;
+}
+
+/* Empty, no-match, and error states for lists. */
+.list-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-3);
+}
+
+.list-state-text {
+    margin: 0;
+}
+
+.list-state--error .list-state-text {
+    color: var(--color-danger-text);
+}
+
+#brook-toast.is-error {
+    border-color: var(--color-danger);
+}
+
+.library-scan-status:empty {
+    padding: 0;
+}
+
+.lyrics-close-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+/* Honour the desktop reduced-motion setting everywhere, not only in the
+   fullscreen panes. The visualizer also stops its frame loop in JS. */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+
+    .now-playing-bar .cover:hover,
+    .fullscreen-buttons button:hover,
+    #fullscreen-cover-overlay .fullscreen-buttons button:hover,
+    .player-controls .buttons .play-pause-btn:hover {
+        transform: none;
+    }
 }

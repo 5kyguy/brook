@@ -17,6 +17,7 @@ function initSidebarToggle(): void {
   const setCollapsed = (collapsed: boolean) => {
     document.body.classList.toggle("sidebar-collapsed", collapsed);
     toggle.title = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    toggle.setAttribute("aria-label", toggle.title);
     toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
   };
 
@@ -36,5 +37,8 @@ function initSidebarToggle(): void {
 export function setVolumeButtonMuted(muted: boolean, volume: number): void {
   const volumeBtn = document.getElementById("volume-btn");
   if (!volumeBtn) return;
-  volumeBtn.innerHTML = muted || volume === 0 ? SVG_MUTE(20) : SVG_VOLUME(20);
+  const silent = muted || volume === 0;
+  volumeBtn.innerHTML = silent ? SVG_MUTE(20) : SVG_VOLUME(20);
+  volumeBtn.title = silent ? "Unmute" : "Mute";
+  volumeBtn.setAttribute("aria-label", volumeBtn.title);
 }

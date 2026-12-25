@@ -3,7 +3,11 @@ import type { PlaybackState, RepeatMode, Track } from "../types";
 import { applyTrackCovers, COVER_PLACEHOLDER, setCoverImage } from "../ui/cover-art";
 import { formatDuration, trackArtist, trackLabel } from "../ui/dom";
 import { SVG_HEART, SVG_HEART_FILLED, SVG_PAUSE, SVG_PLAY } from "../ui/icons";
-import { bindDragSlider } from "./slider";
+import { prefersReducedMotion, onReducedMotionChange } from "../ui/motion";
+import { syncRepeatButton, syncShuffleButton, seekValueText } from "./bar";
+import { trapTab } from "../ui/modal";
+import { hasOpenModal } from "./shortcuts";
+import { bindDragSlider, setSliderAria } from "./slider";
 
 const SMOOTHING = 0.38;
 type VisualizerLevel = 0 | 1 | 2 | 3;
@@ -51,7 +55,7 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
   const artistEl = document.getElementById("fullscreen-track-artist");
   const visualizerBtn = document.getElementById("fs-visualizer-btn");
   const closeBtn = document.getElementById("close-fullscreen-cover-btn");
-  const barCover = document.querySelector<HTMLImageElement>(".now-playing-bar .cover");
+  const openBtn = document.getElementById("open-fullscreen-btn");
 
   const fsPlayBtn = document.getElementById("fs-play-pause-btn");
   const fsShuffleBtn = document.getElementById("fs-shuffle-btn");
@@ -80,19 +84,19 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
   let durationSecs = 0;
   let positionSecs = 0;
   let fsScrubbing = false;
+  let reducedMotion = prefersReducedMotion();
+  let returnFocus: HTMLElement | null = null;
 
   const isOpen = () => overlay.style.display !== "none";
 
   const syncLikeButton = (track: Track | null) => {
     if (!fsLikeBtn) return;
-    if (!track) {
-      fsLikeBtn.classList.remove("active");
-      fsLikeBtn.innerHTML = SVG_HEART(20);
-      return;
-    }
-    fsLikeBtn.classList.toggle("active", track.isFavorite);
-    fsLikeBtn.innerHTML = track.isFavorite ? SVG_HEART_FILLED(20) : SVG_HEART(20);
-    fsLikeBtn.title = track.isFavorite ? "Remove from Favorites" : "Save to Favorites";
+    const liked = Boolean(track?.isFavorite);
+    fsLikeBtn.classList.toggle("active", liked);
+    fsLikeBtn.innerHTML = liked ? SVG_HEART_FILLED(20) : SVG_HEART(20);
+    fsLikeBtn.title = liked ? "Remove from Favorites" : "Save to Favorites";
+    fsLikeBtn.setAttribute("aria-label", fsLikeBtn.title);
+    fsLikeBtn.setAttribute("aria-pressed", liked ? "true" : "false");
   };
 
   const syncUpNext = (next: Track | null) => {
@@ -102,6 +106,7 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
       return;
     }
     upNextBtn.hidden = false;
+    upNextBtn.setAttribute("aria-label", `Up next: ${trackLabel(next)} by ${trackArtist(next)}. Skip to it`);
     if (upNextTitle) upNextTitle.textContent = trackLabel(next);
     if (upNextArtist) upNextArtist.textContent = trackArtist(next);
     if (upNextCover) {
@@ -117,6 +122,7 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
     const playing = playbackStatus === "playing";
     fsPlayBtn.innerHTML = playing ? SVG_PAUSE(28) : SVG_PLAY(28);
     fsPlayBtn.title = playing ? "Pause" : "Play";
+    fsPlayBtn.setAttribute("aria-label", fsPlayBtn.title);
   };
 
   const setFsProgressUi = (position: number, duration: number) => {
@@ -127,14 +133,12 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
       const ratio = duration > 0 ? bounded / duration : 0;
       fsProgressFill.style.width = `${ratio * 100}%`;
     }
+    if (fsProgressBar) setSliderAria(fsProgressBar, bounded, duration, seekValueText(bounded, duration));
   };
 
   const syncFsQueueControls = (shuffle: boolean, repeat: RepeatMode) => {
-    fsShuffleBtn?.classList.toggle("active", shuffle);
-    if (fsRepeatBtn) {
-      fsRepeatBtn.classList.toggle("active", repeat !== "off");
-      fsRepeatBtn.classList.toggle("repeat-one", repeat === "one");
-    }
+    syncShuffleButton(fsShuffleBtn, shuffle);
+    syncRepeatButton(fsRepeatBtn, repeat);
   };
 
   const resizeCanvas = () => {
@@ -203,7 +207,7 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
   };
 
   const stepAnimation = () => {
-    if (!isOpen() || visualizerLevel === 0) {
+    if (!isOpen() || visualizerLevel === 0 || reducedMotion) {
       animationFrame = 0;
       return;
     }
@@ -224,7 +228,8 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
   };
 
   const startAnimation = () => {
-    if (animationFrame !== 0) return;
+    // Reduced motion: no animated spectrum, so no frame loop at all.
+    if (animationFrame !== 0 || reducedMotion) return;
     animationFrame = window.requestAnimationFrame(stepAnimation);
   };
 
@@ -255,11 +260,15 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
     if (visualizerBtn) {
       visualizerBtn.title = title;
       visualizerBtn.setAttribute("aria-label", title);
+      visualizerBtn.setAttribute("aria-pressed", active ? "true" : "false");
     }
 
-    void api.playback.setVisualizerActive(active);
+    // The blur levels still apply with reduced motion; only the moving
+    // spectrum (and the backend events that feed it) stays off.
+    const animate = active && !reducedMotion;
+    void api.playback.setVisualizerActive(animate);
 
-    if (active) {
+    if (animate) {
       startAnimation();
     } else {
       targetBins = [];
@@ -280,6 +289,10 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
 
   const open = () => {
     if (!currentTrack) return;
+    if (!isOpen()) {
+      const previous = document.activeElement;
+      returnFocus = previous instanceof HTMLElement ? previous : null;
+    }
     syncTrackUi(currentTrack);
     overlay.style.display = "flex";
     document.body.classList.add("fullscreen-active");
@@ -289,18 +302,23 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
     resizeCanvas();
     updateFsPlayButton();
     setFsProgressUi(positionSecs, durationSecs);
+    closeBtn?.focus();
   };
 
   const close = () => {
+    const wasOpen = isOpen();
     overlay.style.display = "none";
     document.body.classList.remove("fullscreen-active");
     overlay.classList.remove("lyrics-open");
     handlers.onFullscreenClose?.();
     visualizerLevel = 0;
     syncPresentation();
+    if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
+    returnFocus = null;
   };
 
-  barCover?.addEventListener("click", () => open());
+  openBtn?.addEventListener("click", () => open());
+  trapTab(overlay, isOpen);
   closeBtn?.addEventListener("click", (event) => {
     event.stopPropagation();
     close();
@@ -382,13 +400,27 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
       onSeek: (value) => {
         void api.playback.seek(value);
       },
+      keyboard: {
+        label: "Seek",
+        step: 5,
+        bigStep: 30,
+        getValue: () => positionSecs,
+      },
     });
   }
 
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && isOpen()) {
-      close();
-    }
+    if (event.key !== "Escape" || event.defaultPrevented || !isOpen()) return;
+    // A dialog over the player (queue, add to playlist) closes first; the
+    // shortcut handler takes that Escape.
+    if (hasOpenModal()) return;
+    event.preventDefault();
+    close();
+  });
+
+  onReducedMotionChange((reduced) => {
+    reducedMotion = reduced;
+    if (isOpen()) syncPresentation();
   });
 
   window.addEventListener("resize", () => {
@@ -397,7 +429,7 @@ export function initVisualizer(handlers: FullscreenHandlers = {}): VisualizerCon
   });
 
   void api.events.onPlaybackSpectrum((payload) => {
-    if (!isOpen() || visualizerLevel === 0) return;
+    if (!isOpen() || visualizerLevel === 0 || reducedMotion) return;
     targetBins = payload.bins;
     startAnimation();
   });

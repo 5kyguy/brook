@@ -4,7 +4,7 @@ import { setCoverImage } from "../ui/cover-art";
 import { SVG_HEART, SVG_HEART_FILLED, SVG_PAUSE, SVG_PLAY } from "../ui/icons";
 import { setVolumeButtonMuted } from "../ui/shell";
 import * as api from "../api";
-import { bindDragSlider } from "./slider";
+import { bindDragSlider, setSliderAria } from "./slider";
 
 export interface PlayerBar {
   sync(state: PlaybackState): void;
@@ -26,6 +26,34 @@ export interface PlayerBarOptions {
 const PLACEHOLDER_TITLE = "Nothing playing";
 const PLACEHOLDER_ARTIST = "Pick a track from your library";
 
+/** "1:23 of 4:56" for a seek slider. */
+export function seekValueText(position: number, duration: number): string {
+  return `${formatDuration(position)} of ${formatDuration(duration)}`;
+}
+
+export const REPEAT_LABELS: Record<RepeatMode, string> = {
+  off: "Repeat: off",
+  all: "Repeat: all",
+  one: "Repeat: one track",
+};
+
+export function syncShuffleButton(button: HTMLElement | null, shuffle: boolean): void {
+  if (!button) return;
+  button.classList.toggle("active", shuffle);
+  button.setAttribute("aria-pressed", shuffle ? "true" : "false");
+}
+
+/** Repeat has three states, so the label names the mode; `aria-pressed`
+ *  says whether any repeat is on, and the "1" badge marks repeat-one. */
+export function syncRepeatButton(button: HTMLElement | null, repeat: RepeatMode): void {
+  if (!button) return;
+  button.classList.toggle("active", repeat !== "off");
+  button.classList.toggle("repeat-one", repeat === "one");
+  button.setAttribute("aria-pressed", repeat === "off" ? "false" : "true");
+  button.setAttribute("aria-label", REPEAT_LABELS[repeat]);
+  button.title = REPEAT_LABELS[repeat];
+}
+
 export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
   const titleEl = document.querySelector<HTMLElement>(".now-playing-bar .details .title");
   const albumEl = document.querySelector<HTMLElement>(".now-playing-bar .details .album");
@@ -46,6 +74,7 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
   const volumeFill = document.getElementById("volume-fill");
   const volumeBtn = document.getElementById("volume-btn");
   const coverEl = document.querySelector<HTMLImageElement>(".now-playing-bar .cover");
+  const fullscreenBtn = document.getElementById("open-fullscreen-btn") as HTMLButtonElement | null;
 
   let currentTrack: Track | null = null;
   let playbackStatus: PlaybackState["status"] = "stopped";
@@ -59,27 +88,22 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
     const playing = playbackStatus === "playing";
     playBtn.innerHTML = playing ? SVG_PAUSE(20) : SVG_PLAY(20);
     playBtn.title = playing ? "Pause" : "Play";
+    playBtn.setAttribute("aria-label", playBtn.title);
   };
 
   const updateLikeButton = (track: Track | null) => {
     if (!likeBtn) return;
-    if (!track) {
-      likeBtn.classList.remove("active");
-      likeBtn.innerHTML = SVG_HEART(20);
-      likeBtn.title = "Save to Favorites";
-      return;
-    }
-    likeBtn.classList.toggle("active", track.isFavorite);
-    likeBtn.innerHTML = track.isFavorite ? SVG_HEART_FILLED(20) : SVG_HEART(20);
-    likeBtn.title = track.isFavorite ? "Remove from Favorites" : "Save to Favorites";
+    const liked = Boolean(track?.isFavorite);
+    likeBtn.classList.toggle("active", liked);
+    likeBtn.innerHTML = liked ? SVG_HEART_FILLED(20) : SVG_HEART(20);
+    likeBtn.title = liked ? "Remove from Favorites" : "Save to Favorites";
+    likeBtn.setAttribute("aria-label", likeBtn.title);
+    likeBtn.setAttribute("aria-pressed", liked ? "true" : "false");
   };
 
   const syncQueueControls = (shuffle: boolean, repeat: RepeatMode) => {
-    shuffleBtn?.classList.toggle("active", shuffle);
-    if (repeatBtn) {
-      repeatBtn.classList.toggle("active", repeat !== "off");
-      repeatBtn.classList.toggle("repeat-one", repeat === "one");
-    }
+    syncShuffleButton(shuffleBtn, shuffle);
+    syncRepeatButton(repeatBtn, repeat);
   };
 
   const setVolumeUi = (level: number) => {
@@ -89,6 +113,7 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
       volumeFill.style.width = `${pct}%`;
     }
     setVolumeButtonMuted(false, level);
+    if (volumeBar) setSliderAria(volumeBar, level, 1, `${Math.round(pct)}%`);
   };
 
   const setProgressUi = (position: number, duration: number) => {
@@ -99,6 +124,7 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
       const ratio = duration > 0 ? bounded / duration : 0;
       progressFill.style.width = `${ratio * 100}%`;
     }
+    if (progressBar) setSliderAria(progressBar, bounded, duration, seekValueText(bounded, duration));
   };
 
   playBtn?.addEventListener("click", () => {
@@ -116,7 +142,7 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
 
   shuffleBtn?.addEventListener("click", () => {
     void Promise.resolve(options.onToggleShuffle?.()).then((shuffle) => {
-      if (typeof shuffle === "boolean") shuffleBtn.classList.toggle("active", shuffle);
+      if (typeof shuffle === "boolean") syncShuffleButton(shuffleBtn, shuffle);
     });
   });
 
@@ -148,8 +174,9 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
   addPlaylistBtn?.addEventListener("click", openAddToPlaylist);
   mobileAddPlaylistBtn?.addEventListener("click", openAddToPlaylist);
 
-  if (likeBtn) likeBtn.innerHTML = SVG_HEART(20);
+  updateLikeButton(null);
   updatePlayButton();
+  syncQueueControls(false, "off");
 
   if (progressBar) {
     bindDragSlider(progressBar, {
@@ -167,6 +194,12 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
       onSeek: (value) => {
         void api.playback.seek(value);
       },
+      keyboard: {
+        label: "Seek",
+        step: 5,
+        bigStep: 30,
+        getValue: () => positionSecs,
+      },
     });
   }
 
@@ -182,6 +215,12 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
         volume = value;
         void api.playback.setVolume(value);
         setVolumeUi(value);
+      },
+      keyboard: {
+        label: "Volume",
+        step: 0.05,
+        bigStep: 0.2,
+        getValue: () => volume,
       },
     });
   }
@@ -208,20 +247,15 @@ export function initPlayerBar(options: PlayerBarOptions = {}): PlayerBar {
         titleEl.textContent = PLACEHOLDER_TITLE;
         albumEl.textContent = "";
         artistEl.textContent = PLACEHOLDER_ARTIST;
-        if (coverEl) {
-          setCoverImage(coverEl, null);
-          coverEl.style.cursor = "default";
-        }
+        if (coverEl) setCoverImage(coverEl, null);
+        if (fullscreenBtn) fullscreenBtn.disabled = true;
         return;
       }
       titleEl.textContent = trackLabel(track);
       albumEl.textContent = track.album ?? "";
       artistEl.textContent = track.artist ?? trackSubtitle(track);
-      if (coverEl) {
-        setCoverImage(coverEl, track.id);
-        coverEl.style.cursor = "pointer";
-        coverEl.title = "Open fullscreen player";
-      }
+      if (coverEl) setCoverImage(coverEl, track.id);
+      if (fullscreenBtn) fullscreenBtn.disabled = false;
     },
     setProgress(position, duration) {
       durationSecs = duration;

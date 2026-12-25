@@ -1,5 +1,6 @@
 import type { Track } from "../types";
-import { formatDuration, trackArtist, trackLabel } from "../ui/dom";
+import { escapeHtml, formatDuration, isActivationKey, trackArtist, trackLabel } from "../ui/dom";
+import { closeModal, openModal } from "../ui/modal";
 
 export interface QueuePanelController {
   refresh(): void;
@@ -16,13 +17,6 @@ export interface QueuePanelDeps {
   onReorder: (fromIndex: number, toIndex: number) => void;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 export function initQueuePanel(deps: QueuePanelDeps): QueuePanelController {
   const overlay = document.getElementById("queue-modal-overlay");
@@ -39,12 +33,12 @@ export function initQueuePanel(deps: QueuePanelDeps): QueuePanelController {
   let dragArmed = false;
 
   const open = () => {
-    overlay.classList.add("open");
     refresh();
+    openModal(overlay, { activeClass: "open", initialFocus: closeBtn });
   };
 
   const close = () => {
-    overlay.classList.remove("open");
+    closeModal(overlay, "open");
   };
 
   const wireDragReorder = () => {
@@ -123,7 +117,11 @@ export function initQueuePanel(deps: QueuePanelDeps): QueuePanelController {
         return `
           <div class="queue-track-item${isPlaying ? " playing" : ""}"
                data-track-id="${escapeHtml(track.id)}"
-               data-queue-index="${index}">
+               data-queue-index="${index}"
+               role="listitem"
+               tabindex="0"
+               aria-label="Play ${title} by ${artist}${isPlaying ? " (now playing)" : ""}"
+               ${isPlaying ? 'aria-current="true"' : ""}>
             <span class="drag-handle" aria-hidden="true" title="Drag to reorder">
               <use svg="!lucide/grip-vertical.svg" size="16" />
             </span>
@@ -132,7 +130,7 @@ export function initQueuePanel(deps: QueuePanelDeps): QueuePanelController {
               <div class="artist">${artist}</div>
             </div>
             <span class="duration">${duration}</span>
-            <button type="button" class="queue-remove-btn" title="Remove from queue" data-remove-id="${escapeHtml(track.id)}">
+            <button type="button" class="queue-remove-btn" title="Remove from queue" aria-label="Remove ${title} from queue" data-remove-id="${escapeHtml(track.id)}">
               <use svg="!lucide/x.svg" size="20" />
             </button>
           </div>
@@ -140,7 +138,16 @@ export function initQueuePanel(deps: QueuePanelDeps): QueuePanelController {
       })
       .join("");
 
+    listEl.setAttribute("role", "list");
     listEl.querySelectorAll<HTMLElement>(".queue-track-item").forEach((row) => {
+      row.addEventListener("keydown", (event) => {
+        if (event.target !== row || !isActivationKey(event)) return;
+        event.preventDefault();
+        const trackId = row.dataset.trackId;
+        if (!trackId) return;
+        deps.onJump(trackId);
+        close();
+      });
       row.addEventListener("click", (event) => {
         if ((event.target as HTMLElement).closest(".queue-remove-btn")) return;
         if ((event.target as HTMLElement).closest(".drag-handle")) return;

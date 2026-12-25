@@ -1,4 +1,5 @@
 import * as api from "../api";
+import { BlobUrlLru } from "./blob-url-cache";
 
 export const COVER_PLACEHOLDER = "./assets/appicon.png";
 
@@ -7,12 +8,24 @@ export const COVER_PLACEHOLDER = "./assets/appicon.png";
  *  headers use the full image. */
 export type CoverVariant = "thumb" | "full";
 
+/** Most recent covers kept as object URLs. Older ones are revoked so a long
+ *  session does not pin every cover it ever showed. Thumbs are ~5 KB each;
+ *  full covers can be hundreds of KB, so far fewer of those stay. */
+export const COVER_CACHE_LIMITS: Record<CoverVariant, number> = {
+  thumb: 600,
+  full: 24,
+};
+
 // Separate URL caches per variant so a list thumb and a player full do not
 // clobber each other for the same track.
-const coverUrlCache = new Map<CoverVariant, Map<string, string>>([
-  ["thumb", new Map()],
-  ["full", new Map()],
+const coverUrlCache = new Map<CoverVariant, BlobUrlLru>([
+  ["thumb", new BlobUrlLru(COVER_CACHE_LIMITS.thumb)],
+  ["full", new BlobUrlLru(COVER_CACHE_LIMITS.full)],
 ]);
+
+/** One fetch per (variant, track) at a time, so two callers never mint two
+ *  object URLs for the same cover and revoke the one still loading. */
+const coverRequests = new Map<string, Promise<string>>();
 
 const MAX_CONCURRENT_COVERS = 6;
 let coversInFlight = 0;
@@ -55,7 +68,11 @@ export async function getTrackCoverUrl(
     return COVER_PLACEHOLDER;
   }
 
-  return new Promise((resolve) => {
+  const requestKey = `${variant}:${trackId}`;
+  const inFlight = coverRequests.get(requestKey);
+  if (inFlight) return inFlight;
+
+  const request = new Promise<string>((resolve) => {
     scheduleCoverTask(async () => {
       try {
         const art =
@@ -76,7 +93,11 @@ export async function getTrackCoverUrl(
         resolve(COVER_PLACEHOLDER);
       }
     });
+  }).finally(() => {
+    coverRequests.delete(requestKey);
   });
+  coverRequests.set(requestKey, request);
+  return request;
 }
 
 /** List rows use the small thumbnail, fetched in one batched IPC round-trip
@@ -116,7 +137,16 @@ export function applyTrackCovers(container: HTMLElement): void {
       return;
     }
     const byId = new Map(items.map((i) => [i.id, i.art]));
+    // Rows that share a cover (or that another batch already resolved) reuse
+    // one object URL instead of minting another, which would replace and
+    // revoke the first while it may still be loading.
+    const minted = new Map<string, string>();
     for (const n of need) {
+      const shared = minted.get(n.id) ?? cache.get(n.id);
+      if (shared) {
+        n.img.src = shared;
+        continue;
+      }
       const art = byId.get(n.id);
       if (!art?.data?.length) {
         cache.set(n.id, COVER_PLACEHOLDER);
@@ -127,6 +157,7 @@ export function applyTrackCovers(container: HTMLElement): void {
       const url = URL.createObjectURL(blob);
       cache.set(n.id, url);
       n.img.src = url;
+      minted.set(n.id, url);
     }
   });
 }
