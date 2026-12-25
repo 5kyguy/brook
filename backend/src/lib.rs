@@ -41,21 +41,118 @@ pub mod scanner {
         pub lrc_path: Option<String>,
     }
 
-    pub fn scan_files(music_root: &Path) -> Result<Vec<ScannedFile>, String> {
+    /// Audio files under a music root, plus directories the walk could not read.
+    #[derive(Debug, Default)]
+    pub struct ScanWalk {
+        pub files: Vec<ScannedFile>,
+        /// Directories or files the walk could not read.
+        pub errors: usize,
+        pub first_error: Option<String>,
+        /// Absolute paths of unreadable directories (or files) below the root.
+        /// Tracks under these paths stay available; tracks elsewhere can still
+        /// be marked missing.
+        pub unreadable_dirs: Vec<PathBuf>,
+    }
+
+    impl ScanWalk {
+        pub fn is_complete(&self) -> bool {
+            self.unreadable_dirs.is_empty() && self.errors == 0
+        }
+
+        fn record_error(&mut self, path: Option<&Path>, message: String) {
+            self.errors += 1;
+            if self.first_error.is_none() {
+                self.first_error = Some(message);
+            }
+            if let Some(path) = path {
+                if !self.unreadable_dirs.iter().any(|seen| seen == path) {
+                    self.unreadable_dirs.push(path.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn is_ignorable_walk_error(err: &walkdir::Error) -> bool {
+        if err.loop_ancestor().is_some() {
+            return true;
+        }
+        let Some(path) = err.path() else {
+            return false;
+        };
+        let Some(io) = err.io_error() else {
+            return false;
+        };
+        let symlink = std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !symlink {
+            return false;
+        }
+        if io.kind() == std::io::ErrorKind::NotFound {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            if io.raw_os_error() == Some(40) {
+                return true;
+            }
+        }
+        io.kind() == std::io::ErrorKind::InvalidInput || io.to_string().contains("symbolic link")
+    }
+
+    /// Walk `music_root`. Fails when the root is missing or unreadable; read
+    /// errors below the root are recorded per path so the caller can protect
+    /// only those subtrees. `on_progress` is called with the number of walk
+    /// entries visited so a long walk still counts as scan activity.
+    pub fn scan_files(music_root: &Path) -> Result<ScanWalk, String> {
+        scan_files_with_progress(music_root, &mut |_| {})
+    }
+
+    pub fn scan_files_with_progress(
+        music_root: &Path,
+        on_progress: &mut dyn FnMut(usize),
+    ) -> Result<ScanWalk, String> {
         if !music_root.is_dir() {
             return Err(format!(
-                "Music directory not found: {}",
+                "Music folder not found: {}. Check that its drive is mounted.",
                 music_root.display()
             ));
         }
+        std::fs::read_dir(music_root).map_err(|e| {
+            format!(
+                "Music folder is not readable: {} ({e})",
+                music_root.display()
+            )
+        })?;
 
-        let mut files = Vec::new();
+        let mut walk = ScanWalk::default();
+        let mut visited = 0usize;
+        let mut last_progress = std::time::Instant::now();
 
         for entry in walkdir::WalkDir::new(music_root)
             .follow_links(true)
             .into_iter()
-            .filter_map(|e| e.ok())
         {
+            visited += 1;
+            if visited == 1
+                || visited % 500 == 0
+                || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                on_progress(visited);
+                last_progress = std::time::Instant::now();
+            }
+
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if is_ignorable_walk_error(&e) {
+                        continue;
+                    }
+                    let path = e.path().map(Path::to_path_buf);
+                    walk.record_error(path.as_deref().or(Some(music_root)), e.to_string());
+                    continue;
+                }
+            };
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -74,13 +171,18 @@ pub mod scanner {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| absolute_path.to_string_lossy().into_owned());
 
-            let metadata = std::fs::metadata(path)
-                .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
+            let metadata = match std::fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    walk.record_error(Some(path), format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
 
             let lrc = resolve_lrc(path, &stem);
             let has_lrc = lrc.is_some();
 
-            files.push(ScannedFile {
+            walk.files.push(ScannedFile {
                 id: relative_path.clone(),
                 relative_path,
                 absolute_path: absolute_path.to_string_lossy().into_owned(),
@@ -97,8 +199,35 @@ pub mod scanner {
             });
         }
 
-        files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        Ok(files)
+        walk.files
+            .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        on_progress(visited);
+        Ok(walk)
+    }
+
+    /// Relative prefixes under `music_root` for unreadable paths. An empty
+    /// prefix means the root itself was unreadable and every track is protected.
+    pub fn unreadable_prefixes(music_root: &Path, unreadable: &[PathBuf]) -> Vec<String> {
+        let mut prefixes = Vec::new();
+        for path in unreadable {
+            if path == music_root {
+                prefixes.push(String::new());
+                continue;
+            }
+            let relative = path
+                .strip_prefix(music_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+            let trimmed = relative.trim_matches('/').to_string();
+            if trimmed.is_empty() {
+                prefixes.push(String::new());
+            } else {
+                prefixes.push(trimmed);
+            }
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        prefixes
     }
 
     fn file_stem(path: &Path) -> Option<String> {
@@ -681,6 +810,9 @@ fn apply_play_argv(app: &tauri::AppHandle, argv: &[String]) -> bool {
 
 const RELEASE_REPO: &str = "5kyguy/brook";
 
+/// HTTPS only, including redirects, and TLS 1.2 or newer.
+const CURL_HTTPS_ARGS: [&str; 5] = ["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"];
+
 /// Replace this AppImage with the latest GitHub release. The library stays.
 /// A running player is asked to quit. The mounted file is deleted after it exits.
 fn update() -> Result<(), String> {
@@ -750,13 +882,7 @@ fn update() -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(&launcher, launcher_script(&dest))
-        .map_err(|error| format!("could not write {}: {error}", launcher.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
-    }
+    write_file_atomic(&launcher, &launcher_script(&dest), 0o755)?;
 
     schedule_old_appimage_removal(&current);
     let _ = std::process::Command::new(&dest).arg("--quit").status();
@@ -791,6 +917,7 @@ fn system_command(program: &str) -> std::process::Command {
 fn fetch_latest_release() -> Result<GithubRelease, String> {
     let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
     let output = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args([
             "-fsSL",
             "--max-time",
@@ -833,6 +960,7 @@ fn release_asset<'a>(assets: &'a [GithubAsset], arch: &str) -> Result<&'a Github
 
 fn curl_to_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
     let status = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args(["-fL", "--retry", "3", "--max-time", "300", "-o"])
         .arg(dest)
         .arg(url)
@@ -845,7 +973,9 @@ fn curl_to_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Check `SHA256SUMS` when the release published one. A missing file is fine.
+/// Check the download against the release `SHA256SUMS`. A missing file, a
+/// missing entry, or a mismatch stops the update: an unverified AppImage is
+/// never installed.
 fn verify_release_checksum(
     path: &std::path::Path,
     filename: &str,
@@ -853,40 +983,100 @@ fn verify_release_checksum(
 ) -> Result<(), String> {
     let url = format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/SHA256SUMS");
     let output = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args(["-fsSL", "--max-time", "30", &url])
         .output()
         .map_err(|error| format!("could not run curl: {error}"))?;
     if !output.status.success() {
-        return Ok(());
+        return Err(format!(
+            "could not download SHA256SUMS for {tag}; refusing to install an unverified AppImage"
+        ));
     }
     let sums = String::from_utf8_lossy(&output.stdout);
-    let expected = sums.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        (name == filename).then(|| hash.to_string())
-    });
-    let Some(expected) = expected else {
-        return Err(format!("no checksum entry for {filename}"));
+    let Some(expected) = checksum_for(&sums, filename) else {
+        return Err(format!(
+            "no checksum entry for {filename} in SHA256SUMS; refusing to install"
+        ));
     };
     let hashed = system_command("sha256sum")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|error| format!("could not run sha256sum: {error}"))?;
     if !hashed.status.success() {
-        return Err("checksum verification failed".to_string());
+        return Err("could not hash the downloaded AppImage".to_string());
     }
     let actual = String::from_utf8_lossy(&hashed.stdout);
     let actual = actual.split_whitespace().next().unwrap_or("");
-    if actual.eq_ignore_ascii_case(&expected) {
+    if checksum_matches(actual, &expected) {
         Ok(())
     } else {
-        Err("checksum verification failed".to_string())
+        Err(format!(
+            "checksum mismatch for {filename}; refusing to install"
+        ))
     }
 }
 
+/// The SHA-256 listed for `filename` in a `SHA256SUMS` file, lowercased.
+/// Accepts `<hash>  name`, `<hash> *name`, and an optional leading `./`.
+/// Lines without a 64-digit hex hash and one name are skipped.
+fn checksum_for(sums: &str, filename: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        if parts.next().is_some() || !is_sha256_hex(hash) {
+            return None;
+        }
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
+        (name == filename).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checksum_matches(actual: &str, expected: &str) -> bool {
+    is_sha256_hex(actual) && actual.eq_ignore_ascii_case(expected)
+}
+
+/// Write `contents` to a temp file beside `path`, then rename it into place,
+/// so a failed write never leaves a truncated launcher behind.
+fn write_file_atomic(path: &std::path::Path, contents: &str, mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("could not find the folder for {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("invalid file name: {}", path.display()))?;
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not write {}: {error}", path.display())
+    })
+}
+
 fn launcher_script(appimage: &std::path::Path) -> String {
-    let path = appimage.display().to_string().replace('"', "\\\"");
+    let path = bash_double_quote_escape(&appimage.display().to_string());
     format!(
         r#"#!/usr/bin/env bash
 # brook-cli: uninstall
@@ -916,6 +1106,18 @@ done
 exec "$APPIMAGE" "$@"
 "#
     )
+}
+
+/// Escape a value for a bash double-quoted string.
+fn bash_double_quote_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn schedule_old_appimage_removal(old: &std::path::Path) {
@@ -1094,12 +1296,22 @@ fn recorded_appimage(text: &str) -> Option<std::path::PathBuf> {
 }
 
 fn xdg_data_home() -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
-        if !path.is_empty() {
-            return Some(std::path::PathBuf::from(path));
+    xdg_data_home_from(std::env::var_os("XDG_DATA_HOME"), dirs::home_dir())
+}
+
+/// The XDG Base Directory spec says relative paths are invalid and must be
+/// ignored, so an empty or relative `XDG_DATA_HOME` falls back to
+/// `$HOME/.local/share`.
+fn xdg_data_home_from(
+    env: Option<std::ffi::OsString>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = env.map(std::path::PathBuf::from) {
+        if path.is_absolute() {
+            return Some(path);
         }
     }
-    dirs::home_dir().map(|home| home.join(".local/share"))
+    home.map(|home| home.join(".local/share"))
 }
 
 /// `true` when the path is gone. A missing file counts as success.
@@ -1145,6 +1357,115 @@ fn present_main_window(app: &tauri::AppHandle) {
     }
     if let Err(error) = create_main_window(app) {
         eprintln!("[brook] failed to open window: {error}");
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::scanner::scan_files;
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "brook-scan-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let root = temp_root("missing").join("not-mounted");
+        let err = scan_files(&root).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn complete_walk_lists_audio_files() {
+        let root = temp_root("ok");
+        std::fs::create_dir_all(root.join("album")).unwrap();
+        std::fs::write(root.join("album/b.flac"), b"x").unwrap();
+        std::fs::write(root.join("a.mp3"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+
+        let walk = scan_files(&root).unwrap();
+        assert!(walk.is_complete());
+        let ids: Vec<_> = walk.files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["a.mp3", "album/b.flac"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subfolder_marks_walk_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("denied");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("hidden.flac"), b"x").unwrap();
+        std::fs::write(root.join("a.flac"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root can read anything; skip cleanly when the permission bit did not stick.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let walk = scan_files(&root).unwrap();
+        assert!(!walk.is_complete());
+        assert_eq!(walk.files.len(), 1);
+        assert!(walk.unreadable_dirs.iter().any(|path| path == &locked));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_and_loop_do_not_fail_the_walk() {
+        let root = temp_root("symlinks");
+        std::fs::write(root.join("keep.flac"), b"x").unwrap();
+        std::os::unix::fs::symlink("missing-target", root.join("dangling.flac")).unwrap();
+        std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+
+        let walk = scan_files(&root).unwrap();
+        assert!(walk.is_complete(), "{:?}", walk.first_error);
+        assert!(walk.unreadable_dirs.is_empty());
+        let ids: Vec<_> = walk.files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["keep.flac"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_lost_found_is_recorded_without_hiding_other_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("lost-found");
+        let lost = root.join("lost+found");
+        std::fs::create_dir_all(&lost).unwrap();
+        std::fs::write(lost.join("hidden.flac"), b"x").unwrap();
+        std::fs::write(root.join("keep.flac"), b"x").unwrap();
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_dir(&lost).is_ok() {
+            std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let walk = scan_files(&root).unwrap();
+        assert_eq!(walk.files.len(), 1);
+        assert_eq!(walk.files[0].id, "keep.flac");
+        let prefixes = super::scanner::unreadable_prefixes(&root, &walk.unreadable_dirs);
+        assert!(prefixes.iter().any(|prefix| prefix == "lost+found"));
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -1253,5 +1574,126 @@ mod tests {
         assert!(script.contains("APPIMAGE=\"/tmp/Applications/Brook_0.1.2_amd64.AppImage\""));
         assert!(script.contains("brook-cli: uninstall"));
         assert!(script.contains("--uninstall"));
+    }
+
+    #[test]
+    fn launcher_script_escapes_shell_metacharacters_in_the_path() {
+        let script = super::launcher_script(std::path::Path::new(
+            "/tmp/a \"b\" $(touch x) `id` \\/Brook_0.1.2_amd64.AppImage",
+        ));
+        assert!(script.contains(
+            r#"APPIMAGE="/tmp/a \"b\" \$(touch x) \`id\` \\/Brook_0.1.2_amd64.AppImage""#
+        ));
+    }
+
+    const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn checksum_for_matches_the_bare_file_name() {
+        let sums = format!(
+            "{HASH_B}  Brook_0.1.4_aarch64.AppImage\n{HASH_A}  Brook_0.1.4_amd64.AppImage\n"
+        );
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_strips_a_leading_dot_slash_and_binary_marker() {
+        let sums = format!("{HASH_A}  ./Brook_0.1.4_amd64.AppImage\n");
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+        let sums = format!("{HASH_A} *./Brook_0.1.4_amd64.AppImage\n");
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_lowercases_the_hash() {
+        let sums = format!("{}  Brook_0.1.4_amd64.AppImage\n", HASH_A.to_uppercase());
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_reports_a_missing_entry() {
+        let sums = format!("{HASH_A}  Brook_0.1.3_amd64.AppImage\n");
+        assert!(super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").is_none());
+        assert!(super::checksum_for("", "Brook_0.1.4_amd64.AppImage").is_none());
+        // A different directory is not the same file.
+        let sums = format!("{HASH_A}  dist/Brook_0.1.4_amd64.AppImage\n");
+        assert!(super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").is_none());
+    }
+
+    #[test]
+    fn checksum_for_skips_malformed_lines() {
+        let sums = format!(
+            "garbage\nnothex  Brook_0.1.4_amd64.AppImage\n{}  Brook_0.1.4_amd64.AppImage\n{HASH_A}  Brook_0.1.4_amd64.AppImage extra\n{HASH_B}  Brook_0.1.4_amd64.AppImage\n",
+            &HASH_A[..63]
+        );
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_B)
+        );
+    }
+
+    #[test]
+    fn checksum_matches_rejects_a_mismatch() {
+        assert!(super::checksum_matches(HASH_A, HASH_A));
+        assert!(super::checksum_matches(&HASH_A.to_uppercase(), HASH_A));
+        assert!(!super::checksum_matches(HASH_B, HASH_A));
+        assert!(!super::checksum_matches("", HASH_A));
+    }
+
+    #[test]
+    fn xdg_data_home_ignores_relative_and_empty_values() {
+        let home = Some(std::path::PathBuf::from("/home/u"));
+        let fallback = Some(std::path::PathBuf::from("/home/u/.local/share"));
+        assert_eq!(
+            super::xdg_data_home_from(Some("/data".into()), home.clone()),
+            Some(std::path::PathBuf::from("/data"))
+        );
+        assert_eq!(
+            super::xdg_data_home_from(Some("relative/share".into()), home.clone()),
+            fallback
+        );
+        assert_eq!(
+            super::xdg_data_home_from(Some("".into()), home.clone()),
+            fallback
+        );
+        assert_eq!(super::xdg_data_home_from(None, home.clone()), fallback);
+        assert_eq!(super::xdg_data_home_from(Some("rel".into()), None), None);
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_the_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("brook-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("brook");
+        std::fs::write(&path, "old").unwrap();
+        super::write_file_atomic(&path, "new", 0o755).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name() != "brook")
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

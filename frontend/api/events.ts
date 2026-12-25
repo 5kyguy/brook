@@ -10,6 +10,7 @@ import type {
   PlaylistsChangedPayload,
   QueueSnapshot,
   ScanCompletePayload,
+  ScanErrorPayload,
   ScanProgressPayload,
   Track,
 } from "../types";
@@ -33,14 +34,13 @@ export async function onScanComplete(
   });
 }
 
-export function onceScanComplete(): Promise<ScanCompletePayload> {
-  return new Promise((resolve) => {
-    void (async () => {
-      const unlisten = await onScanComplete((payload) => {
-        void unlisten();
-        resolve(payload);
-      });
-    })();
+/** Scan failed, or refused to mark tracks missing (unmounted folder, read errors, steep drop). */
+export async function onScanError(
+  handler: (payload: ScanErrorPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  return listen<ScanErrorPayload>("library:scan-error", (event) => {
+    handler(event.payload);
   });
 }
 

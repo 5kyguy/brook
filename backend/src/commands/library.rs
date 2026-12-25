@@ -68,8 +68,12 @@ fn apply_music_root(state: &State<'_, AppState>, path: PathBuf) -> Result<String
 }
 
 #[tauri::command]
-pub fn start_library_scan(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    library_scan::spawn_background_scan(app, state.inner());
+pub fn start_library_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    allow_large_drop: Option<bool>,
+) -> Result<(), String> {
+    library_scan::spawn_background_scan(app, state.inner(), allow_large_drop.unwrap_or(false));
     Ok(())
 }
 

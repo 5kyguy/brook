@@ -78,7 +78,7 @@ function createFilterGroup(
 
 export function initFilterBar(container: HTMLElement): FilterBar {
   let state = { ...DEFAULT_FILTER_STATE };
-  let facets: LibraryFacets = { artists: [], albums: [], years: [] };
+  let facets: LibraryFacets = { artists: [], albums: [], years: [], trackCount: 0 };
   let changeHandler: ((state: LibraryFilterState) => void) | null = null;
 
   container.className = "library-filters-bar";

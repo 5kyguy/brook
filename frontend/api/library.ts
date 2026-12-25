@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { LibraryFacets, Track, TrackFilter, TracksPage } from "../types";
 import { requireTauri } from "./client";
 import { decodeCoverBatch, sniffImageMime, toCoverBytes, type RawCoverBytes } from "./cover-bytes";
-import { onceScanComplete } from "./events";
+import { onScanComplete, onScanError, onScanProgress } from "./events";
+import { runScanAndWait } from "./scan-wait";
 
 export interface AlbumArtPayload {
   data: Uint8Array<ArrayBuffer>;
@@ -32,9 +33,9 @@ export async function setMusicRoot(path: string): Promise<string> {
   return invoke<string>("set_music_root", { path });
 }
 
-export async function startLibraryScan(): Promise<void> {
+export async function startLibraryScan(allowLargeDrop = false): Promise<void> {
   requireTauri();
-  await invoke("start_library_scan");
+  await invoke("start_library_scan", { allowLargeDrop });
 }
 
 export async function getLibraryFacets(): Promise<LibraryFacets> {
@@ -42,10 +43,19 @@ export async function getLibraryFacets(): Promise<LibraryFacets> {
   return invoke<LibraryFacets>("get_library_facets");
 }
 
-/** Resolves when the current or next background scan finishes. */
-export async function waitForLibraryScanComplete(): Promise<void> {
+/**
+ * Start a background scan (or join the one already running) and wait for it.
+ * Rejects with the backend's `library:scan-error` message, or with a
+ * timeout error when the backend stops sending scan events.
+ */
+export async function scanLibrary(options?: { allowLargeDrop?: boolean }): Promise<void> {
   requireTauri();
-  await onceScanComplete();
+  const allowLargeDrop = options?.allowLargeDrop ?? false;
+  await runScanAndWait(() => startLibraryScan(allowLargeDrop), {
+    onProgress: (handler) => onScanProgress(() => handler()),
+    onComplete: (handler) => onScanComplete(() => handler()),
+    onError: (handler) => onScanError((payload) => handler(payload.message, payload.code)),
+  });
 }
 
 export async function getTracks(filter?: TrackFilter): Promise<Track[]> {

@@ -15,6 +15,9 @@ export interface LibraryPage {
   refreshLiked(): Promise<void>;
   refreshLocalTracks(): Promise<void>;
   setScanStatus(message: string): void;
+  /** Show a scan failure with a Retry button. */
+  setScanError(message: string, code?: string): void;
+  setScanInFlight(inFlight: boolean): void;
   getPlayingTrackId(): string | null;
   setPlayingTrackId(id: string | null): void;
   closeLocalPanel(): void;
@@ -102,6 +105,10 @@ export function initLibraryPage(
   onAddToPlaylist: (track: Track) => void,
 ): LibraryPage {
   const statusEl = document.getElementById("library-scan-status");
+  const retryBtn = document.getElementById("library-scan-retry") as HTMLButtonElement | null;
+  const markMissingBtn = document.getElementById(
+    "library-scan-mark-missing",
+  ) as HTMLButtonElement | null;
   const likedContainer = document.getElementById("library-tracks-container");
   const localListEl = document.getElementById("local-files-list");
   const filtersMount = document.getElementById("library-filters");
@@ -119,6 +126,8 @@ export function initLibraryPage(
   let playingTrackId: string | null = null;
   let libraryHasTracks = false;
   let localPanelOpen = false;
+  let scanInFlight = false;
+  let markMissingArmed = false;
   // The local panel uses a viewport recycler: only the visible rows are in
   // the DOM, and track data is fetched on demand in pages from the backend.
   let virtualList: VirtualTrackList | null = null;
@@ -239,7 +248,7 @@ export function initLibraryPage(
     virtualList?.detach();
   });
 
-  return {
+  const page: LibraryPage = {
     getPlayingTrackId: () => playingTrackId,
     setPlayingTrackId(id) {
       playingTrackId = id;
@@ -273,13 +282,62 @@ export function initLibraryPage(
       }
     },
     setScanStatus(message: string) {
-      if (statusEl) statusEl.textContent = message;
+      if (statusEl) {
+        statusEl.textContent = message;
+        statusEl.classList.remove("is-error");
+      }
+      if (retryBtn) retryBtn.hidden = true;
+      if (markMissingBtn) {
+        markMissingBtn.hidden = true;
+        markMissingBtn.textContent = "Mark missing anyway";
+      }
+      markMissingArmed = false;
+    },
+    setScanError(message: string, code?: string) {
+      scanInFlight = false;
+      if (statusEl) {
+        statusEl.textContent = message;
+        statusEl.classList.add("is-error");
+      }
+      if (retryBtn) {
+        retryBtn.hidden = false;
+        retryBtn.disabled = false;
+      }
+      if (markMissingBtn) {
+        const largeDrop = code === "large_drop";
+        markMissingBtn.hidden = !largeDrop;
+        markMissingBtn.disabled = false;
+        markMissingBtn.textContent = "Mark missing anyway";
+      }
+      markMissingArmed = false;
     },
     closeLocalPanel() {
       setLocalPanelOpen(false);
       localPanelOpen = false;
     },
+    setScanInFlight(inFlight: boolean) {
+      scanInFlight = inFlight;
+      if (retryBtn) retryBtn.disabled = inFlight;
+      if (markMissingBtn) markMissingBtn.disabled = inFlight;
+    },
   };
+
+  retryBtn?.addEventListener("click", () => {
+    if (scanInFlight) return;
+    startBackgroundLibraryScan(page);
+  });
+
+  markMissingBtn?.addEventListener("click", () => {
+    if (scanInFlight) return;
+    if (!markMissingArmed) {
+      markMissingArmed = true;
+      markMissingBtn.textContent = "Confirm mark missing";
+      return;
+    }
+    startBackgroundLibraryScan(page, { allowLargeDrop: true });
+  });
+
+  return page;
 }
 
 /** Fast boot path: facets + liked only (no full local track list). */
@@ -292,8 +350,29 @@ export async function loadCachedLibrary(page: LibraryPage): Promise<void> {
   timer.finish("ok");
 }
 
-/** Start a background scan; UI should listen for `library:scan-complete`. */
-export function startBackgroundLibraryScan(page: LibraryPage): void {
+/**
+ * Start a background scan. Completion is handled by the `library:scan-complete`
+ * listener; failures and a silent backend end in an error state with Retry so
+ * the status never stays on "Scanning…".
+ */
+export function startBackgroundLibraryScan(
+  page: LibraryPage,
+  options?: { allowLargeDrop?: boolean },
+): void {
+  page.setScanInFlight(true);
   page.setScanStatus("Scanning music library…");
-  void api.library.startLibraryScan();
+  void api.library
+    .scanLibrary(options)
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "Library scan failed.";
+      const code =
+        error instanceof Error && "code" in error && typeof error.code === "string"
+          ? error.code
+          : undefined;
+      devLog("scan", `background scan failed: ${message}`);
+      page.setScanError(message, code);
+    })
+    .finally(() => {
+      page.setScanInFlight(false);
+    });
 }

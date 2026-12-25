@@ -1,0 +1,9 @@
+{
+  // Line length is not enforced; changelog section headings repeat across versions.
+  "config": {
+    "MD013": false,
+    "MD024": { "siblings_only": true }
+  },
+  // Release-note boilerplate that mirrors the published release body, not a doc.
+  "ignores": [".github/release-footer.md"]
+}

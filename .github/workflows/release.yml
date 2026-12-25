@@ -5,105 +5,165 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
-  release:
-    permissions:
-      contents: write
+  gate:
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Verify tag matches app version
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          app_version="$(jq -r .version backend/tauri.conf.json)"
-          if [ "$tag" != "$app_version" ]; then
-            echo "Tag version ($tag) does not match backend/tauri.conf.json ($app_version)."
-            exit 1
-          fi
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: backend
+
+      - name: Verify tag matches every version field
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $tag is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          pkg="$(jq -r .version package.json)"
+          conf="$(jq -r .version backend/tauri.conf.json)"
+          cargo="$(awk '/^\[/{in_pkg=($0=="[package]")} in_pkg && /^version[[:space:]]*=/{split($0,a,"\""); print a[2]; exit}' backend/Cargo.toml)"
+          lock="$(awk '/^name = "brook"$/ { getline; gsub(/"/, "", $3); print $3; exit }' backend/Cargo.lock)"
+          fail=0
+          for pair in "package.json=$pkg" "backend/tauri.conf.json=$conf" "backend/Cargo.toml=$cargo" "backend/Cargo.lock=$lock"; do
+            if [ "${pair#*=}" != "$ver" ]; then
+              echo "::error::tag $tag ($ver) does not match ${pair%%=*} (${pair#*=})"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [[ "$ver" == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Extract CHANGELOG notes
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          ver="$VER"
+          awk -v ver="$ver" '
+            BEGIN { p = 0 }
+            /^## / {
+              if (p) exit
+              h = $2
+              sub(/^v/, "", h)
+              sub(/^\[/, "", h)
+              sub(/\].*/, "", h)
+              if (h == ver) { p = 1; next }
+            }
+            p
+          ' CHANGELOG.md | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no notes for $ver"
+            exit 1
+          fi
+          if grep -Eq '^#{1,2} ' notes.md; then
+            echo "::error::extracted notes leaked another heading"
+            exit 1
+          fi
+          {
+            echo "**Changes**"
+            echo
+            cat notes.md
+            echo
+            echo
+            cat .github/release-footer.md
+          } > release-body.md
+          sed "s/{{TAG}}/${GITHUB_REF_NAME}/g" release-body.md > release-body.out
+          mv release-body.out release-body.md
 
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            pkg-config \
-            libasound2-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libgtk-3-dev \
-            patchelf \
-            libfuse2 \
-            file
+            build-essential pkg-config libasound2-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev shellcheck
+      - run: test -f bun.lock
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun test
+      - run: cargo fmt --manifest-path backend/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path backend/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path backend/Cargo.toml --workspace --locked
+      - run: shellcheck scripts/install.sh scripts/uninstall.sh scripts/clean-dev.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-body
+          path: release-body.md
+          if-no-files-found: error
 
-      - name: Install frontend dependencies
-        run: bun install --frozen-lockfile
-
+  build:
+    needs: gate
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-body
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: backend
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev \
+            patchelf libfuse2 file
+      - run: bun install --frozen-lockfile
       - name: Configure AppImage bundler
         run: |
           mkdir -p ~/.cache/tauri
           cp scripts/linuxdeploy-plugin-gtk.sh ~/.cache/tauri/linuxdeploy-plugin-gtk.sh
           chmod +x ~/.cache/tauri/linuxdeploy-plugin-gtk.sh
-
-      - name: Build and release AppImage
-        uses: tauri-apps/tauri-action@v0
+      - name: Build AppImage and upload to a draft release
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Brook ${{ github.ref_name }}
-          releaseBody: |
-            Linux AppImage for x86_64.
-
-            **Install**
-
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/5kyguy/brook/main/scripts/install.sh | bash
-            ```
-
-            Pin a version with `BROOK_VERSION=${{ github.ref_name }}`.
-
-            **Uninstall**
-
-            `brook --uninstall`
-
-            Update an existing install with `brook --update`.
-
-            Remove listening history and cached covers with `brook --uninstall --clear-history`.
-
-            **Verify**
-
-            Checksums are attached as `SHA256SUMS`.
-          releaseDraft: false
-          prerelease: false
+          releaseBody: Draft; notes are applied before publish.
+          releaseDraft: true
+          prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
           projectPath: backend
           args: --bundles appimage
-
-      - name: Publish SHA256SUMS
+      - name: Attach SHA256SUMS and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          files=(backend/target/release/bundle/appimage/*.AppImage)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No AppImage found."
+          dir=backend/target/release/bundle/appimage
+          files=("$dir"/*.AppImage)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one AppImage, found ${#files[@]}"
             exit 1
           fi
-          (
-            cd backend/target/release/bundle/appimage
-            sha256sum *.AppImage > SHA256SUMS
-          )
-          gh release upload "${GITHUB_REF_NAME}" backend/target/release/bundle/appimage/SHA256SUMS --clobber
+          base="$(basename "${files[0]}")"
+          (cd "$dir" && sha256sum -- "$base" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          gh release upload "${GITHUB_REF_NAME}" "$dir/SHA256SUMS" --clobber
+          gh release edit "${GITHUB_REF_NAME}" --notes-file release-body.md --draft=false

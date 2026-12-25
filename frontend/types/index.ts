@@ -89,6 +89,12 @@ export interface ScanProgressPayload {
 
 export interface ScanCompletePayload {
   trackCount: number;
+  warning?: string;
+}
+
+export interface ScanErrorPayload {
+  message: string;
+  code?: string;
 }
 
 export interface FavoritesChangedPayload {
