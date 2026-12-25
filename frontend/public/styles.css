@@ -5339,7 +5339,7 @@ img[src=''] {
     background-repeat: no-repeat;
     background-position: right 0.55rem center;
     background-size: 1rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--boundary);
     border-radius: var(--radius);
     color: var(--foreground);
     font-size: 0.85rem;

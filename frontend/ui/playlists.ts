@@ -118,7 +118,11 @@ export function initPlaylists(
               }, "Could not remove the track from this playlist.");
             }
           : undefined,
-        emptyMessage: "This playlist is empty.",
+        // Nothing left after filtering a non-empty playlist means the search matched nothing.
+        emptyMessage:
+          currentPlaylistTracks.length > 0
+            ? "No tracks match your search."
+            : "This playlist is empty.",
       });
     },
   );

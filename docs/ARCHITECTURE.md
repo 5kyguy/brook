@@ -361,6 +361,7 @@ CREATE TABLE app_settings (
 | ----- | ------- | ---- |
 | `library:scan-progress` | `{ current, total, path? }` | During scan |
 | `library:scan-complete` | `{ track_count }` | Scan finished |
+| `library:scan-error` | `{ message, code? }` | Scan failed, or refused to mark tracks missing (missing or unreadable folder, read errors, a large drop). `code` is `large_drop` when a drop needs the explicit override |
 | `playback:state` | `{ status: playing\|paused\|stopped }` | State change |
 | `playback:position` | `{ position_secs, duration_secs }` | ~4 Hz while playing (250 ms tick) |
 | `playback:spectrum` | `{ bins: number[] }` | ~30 Hz while playing and visualizer active |

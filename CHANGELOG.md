@@ -24,6 +24,16 @@
 - Long sessions no longer keep every cover image in memory
 - Most played tracks on the stats page show their play counts
 - Toasts have a background, and repeat-one shows its badge in the fullscreen player
+- A scan marks tracks it cannot find as missing instead of deleting them, so favorites, playlists, history, and stats keep them, and they come back when the file returns
+- A scan that cannot read the music folder, hits read errors, or would drop more than half of the library stops with a message and a Retry button instead of removing tracks; a real large drop can still be applied with Mark missing anyway
+- The scan status no longer stays on scanning when the scan stops responding
+
+### Install
+
+- The installer and `brook --update` check the AppImage against `SHA256SUMS` by default and stop when the file, its entry, or the checksum does not match; `BROOK_VERIFY=0` skips the check
+- Downloads use HTTPS only and are checked before they replace the installed AppImage
+- The uninstaller and dev clean script only remove files Brook wrote, and the dev clean script asks before deleting shared data
+- aarch64 is no longer listed as supported until an aarch64 AppImage is published
 
 ## 0.1.4
 
