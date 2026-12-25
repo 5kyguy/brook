@@ -63,6 +63,7 @@ impl Database {
                  FROM play_history ph
                  INNER JOIN tracks t ON t.id = ph.track_id
                  WHERE ph.played_at >= ?1 AND ph.played_at < ?2
+                   AND t.missing = 0
                  GROUP BY ph.track_id
                  ORDER BY COUNT(*) DESC, SUM(ph.duration_listened) DESC
                  LIMIT ?3",

@@ -45,6 +45,7 @@ pub fn play_track(state: State<'_, AppState>, id: String) -> Result<(), String> 
 
     let (track, track_row) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.ensure_track_available(&id)?;
         let row = db.get_track_row(&id)?;
         let track = db.get_track(&id)?;
         (track, row)
@@ -64,6 +65,7 @@ pub fn set_upcoming_track(state: State<'_, AppState>, id: Option<String>) -> Res
     let (row, track) = match id {
         Some(id) => {
             let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.ensure_track_available(&id)?;
             let row = db.get_track_row(&id)?;
             let track = db.get_track(&id)?;
             (Some(row), Some(track))

@@ -41,21 +41,118 @@ pub mod scanner {
         pub lrc_path: Option<String>,
     }
 
-    pub fn scan_files(music_root: &Path) -> Result<Vec<ScannedFile>, String> {
+    /// Audio files under a music root, plus directories the walk could not read.
+    #[derive(Debug, Default)]
+    pub struct ScanWalk {
+        pub files: Vec<ScannedFile>,
+        /// Directories or files the walk could not read.
+        pub errors: usize,
+        pub first_error: Option<String>,
+        /// Absolute paths of unreadable directories (or files) below the root.
+        /// Tracks under these paths stay available; tracks elsewhere can still
+        /// be marked missing.
+        pub unreadable_dirs: Vec<PathBuf>,
+    }
+
+    impl ScanWalk {
+        pub fn is_complete(&self) -> bool {
+            self.unreadable_dirs.is_empty() && self.errors == 0
+        }
+
+        fn record_error(&mut self, path: Option<&Path>, message: String) {
+            self.errors += 1;
+            if self.first_error.is_none() {
+                self.first_error = Some(message);
+            }
+            if let Some(path) = path {
+                if !self.unreadable_dirs.iter().any(|seen| seen == path) {
+                    self.unreadable_dirs.push(path.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn is_ignorable_walk_error(err: &walkdir::Error) -> bool {
+        if err.loop_ancestor().is_some() {
+            return true;
+        }
+        let Some(path) = err.path() else {
+            return false;
+        };
+        let Some(io) = err.io_error() else {
+            return false;
+        };
+        let symlink = std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !symlink {
+            return false;
+        }
+        if io.kind() == std::io::ErrorKind::NotFound {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            if io.raw_os_error() == Some(40) {
+                return true;
+            }
+        }
+        io.kind() == std::io::ErrorKind::InvalidInput || io.to_string().contains("symbolic link")
+    }
+
+    /// Walk `music_root`. Fails when the root is missing or unreadable; read
+    /// errors below the root are recorded per path so the caller can protect
+    /// only those subtrees. `on_progress` is called with the number of walk
+    /// entries visited so a long walk still counts as scan activity.
+    pub fn scan_files(music_root: &Path) -> Result<ScanWalk, String> {
+        scan_files_with_progress(music_root, &mut |_| {})
+    }
+
+    pub fn scan_files_with_progress(
+        music_root: &Path,
+        on_progress: &mut dyn FnMut(usize),
+    ) -> Result<ScanWalk, String> {
         if !music_root.is_dir() {
             return Err(format!(
-                "Music directory not found: {}",
+                "Music folder not found: {}. Check that its drive is mounted.",
                 music_root.display()
             ));
         }
+        std::fs::read_dir(music_root).map_err(|e| {
+            format!(
+                "Music folder is not readable: {} ({e})",
+                music_root.display()
+            )
+        })?;
 
-        let mut files = Vec::new();
+        let mut walk = ScanWalk::default();
+        let mut visited = 0usize;
+        let mut last_progress = std::time::Instant::now();
 
         for entry in walkdir::WalkDir::new(music_root)
             .follow_links(true)
             .into_iter()
-            .filter_map(|e| e.ok())
         {
+            visited += 1;
+            if visited == 1
+                || visited % 500 == 0
+                || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                on_progress(visited);
+                last_progress = std::time::Instant::now();
+            }
+
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if is_ignorable_walk_error(&e) {
+                        continue;
+                    }
+                    let path = e.path().map(Path::to_path_buf);
+                    walk.record_error(path.as_deref().or(Some(music_root)), e.to_string());
+                    continue;
+                }
+            };
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -74,13 +171,18 @@ pub mod scanner {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| absolute_path.to_string_lossy().into_owned());
 
-            let metadata = std::fs::metadata(path)
-                .map_err(|e| format!("Failed to read metadata for {}: {e}", path.display()))?;
+            let metadata = match std::fs::metadata(path) {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    walk.record_error(Some(path), format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
 
             let lrc = resolve_lrc(path, &stem);
             let has_lrc = lrc.is_some();
 
-            files.push(ScannedFile {
+            walk.files.push(ScannedFile {
                 id: relative_path.clone(),
                 relative_path,
                 absolute_path: absolute_path.to_string_lossy().into_owned(),
@@ -97,8 +199,35 @@ pub mod scanner {
             });
         }
 
-        files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        Ok(files)
+        walk.files
+            .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        on_progress(visited);
+        Ok(walk)
+    }
+
+    /// Relative prefixes under `music_root` for unreadable paths. An empty
+    /// prefix means the root itself was unreadable and every track is protected.
+    pub fn unreadable_prefixes(music_root: &Path, unreadable: &[PathBuf]) -> Vec<String> {
+        let mut prefixes = Vec::new();
+        for path in unreadable {
+            if path == music_root {
+                prefixes.push(String::new());
+                continue;
+            }
+            let relative = path
+                .strip_prefix(music_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+            let trimmed = relative.trim_matches('/').to_string();
+            if trimmed.is_empty() {
+                prefixes.push(String::new());
+            } else {
+                prefixes.push(trimmed);
+            }
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        prefixes
     }
 
     fn file_stem(path: &Path) -> Option<String> {
@@ -1056,6 +1185,115 @@ fn present_main_window(app: &tauri::AppHandle) {
     }
     if let Err(error) = create_main_window(app) {
         eprintln!("[brook] failed to open window: {error}");
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::scanner::scan_files;
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "brook-scan-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let root = temp_root("missing").join("not-mounted");
+        let err = scan_files(&root).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn complete_walk_lists_audio_files() {
+        let root = temp_root("ok");
+        std::fs::create_dir_all(root.join("album")).unwrap();
+        std::fs::write(root.join("album/b.flac"), b"x").unwrap();
+        std::fs::write(root.join("a.mp3"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+
+        let walk = scan_files(&root).unwrap();
+        assert!(walk.is_complete());
+        let ids: Vec<_> = walk.files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["a.mp3", "album/b.flac"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subfolder_marks_walk_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("denied");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("hidden.flac"), b"x").unwrap();
+        std::fs::write(root.join("a.flac"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Root can read anything; skip cleanly when the permission bit did not stick.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let walk = scan_files(&root).unwrap();
+        assert!(!walk.is_complete());
+        assert_eq!(walk.files.len(), 1);
+        assert!(walk.unreadable_dirs.iter().any(|path| path == &locked));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_and_loop_do_not_fail_the_walk() {
+        let root = temp_root("symlinks");
+        std::fs::write(root.join("keep.flac"), b"x").unwrap();
+        std::os::unix::fs::symlink("missing-target", root.join("dangling.flac")).unwrap();
+        std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+
+        let walk = scan_files(&root).unwrap();
+        assert!(walk.is_complete(), "{:?}", walk.first_error);
+        assert!(walk.unreadable_dirs.is_empty());
+        let ids: Vec<_> = walk.files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["keep.flac"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_lost_found_is_recorded_without_hiding_other_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("lost-found");
+        let lost = root.join("lost+found");
+        std::fs::create_dir_all(&lost).unwrap();
+        std::fs::write(lost.join("hidden.flac"), b"x").unwrap();
+        std::fs::write(root.join("keep.flac"), b"x").unwrap();
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_dir(&lost).is_ok() {
+            std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let walk = scan_files(&root).unwrap();
+        assert_eq!(walk.files.len(), 1);
+        assert_eq!(walk.files[0].id, "keep.flac");
+        let prefixes = super::scanner::unreadable_prefixes(&root, &walk.unreadable_dirs);
+        assert!(prefixes.iter().any(|prefix| prefix == "lost+found"));
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
