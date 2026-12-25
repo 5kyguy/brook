@@ -1,5 +1,6 @@
 import * as api from "../api";
 import type { SmartPlaylistConfig, SmartPlaylistRule } from "../types";
+import { showToast } from "./dom";
 
 /** A field a smart playlist rule can target. `type` drives the value input. */
 interface FieldDef {
@@ -277,6 +278,16 @@ export function wireSmartPlaylistModal(
             : await api.playlists.createSmartPlaylist(name, config);
         close();
         onSaved({ playlistId: playlist.id, openAfterSave });
+      } catch (error) {
+        // Keep the modal open so the user can fix the rule the backend rejected.
+        // Tauri command errors arrive as plain strings, not Error objects.
+        showToast(
+          error instanceof Error
+            ? error.message
+            : typeof error === "string" && error
+              ? error
+              : "Could not save smart playlist.",
+        );
       } finally {
         saving = false;
         saveBtn.removeAttribute("disabled");
