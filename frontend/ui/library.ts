@@ -15,6 +15,8 @@ export interface LibraryPage {
   refreshLiked(): Promise<void>;
   refreshLocalTracks(): Promise<void>;
   setScanStatus(message: string): void;
+  /** Show a scan failure with a Retry button. */
+  setScanError(message: string): void;
   getPlayingTrackId(): string | null;
   setPlayingTrackId(id: string | null): void;
   closeLocalPanel(): void;
@@ -102,6 +104,7 @@ export function initLibraryPage(
   onAddToPlaylist: (track: Track) => void,
 ): LibraryPage {
   const statusEl = document.getElementById("library-scan-status");
+  const retryBtn = document.getElementById("library-scan-retry") as HTMLButtonElement | null;
   const likedContainer = document.getElementById("library-tracks-container");
   const localListEl = document.getElementById("local-files-list");
   const filtersMount = document.getElementById("library-filters");
@@ -239,7 +242,7 @@ export function initLibraryPage(
     virtualList?.detach();
   });
 
-  return {
+  const page: LibraryPage = {
     getPlayingTrackId: () => playingTrackId,
     setPlayingTrackId(id) {
       playingTrackId = id;
@@ -273,13 +276,30 @@ export function initLibraryPage(
       }
     },
     setScanStatus(message: string) {
-      if (statusEl) statusEl.textContent = message;
+      if (statusEl) {
+        statusEl.textContent = message;
+        statusEl.classList.remove("is-error");
+      }
+      if (retryBtn) retryBtn.hidden = true;
+    },
+    setScanError(message: string) {
+      if (statusEl) {
+        statusEl.textContent = message;
+        statusEl.classList.add("is-error");
+      }
+      if (retryBtn) retryBtn.hidden = false;
     },
     closeLocalPanel() {
       setLocalPanelOpen(false);
       localPanelOpen = false;
     },
   };
+
+  retryBtn?.addEventListener("click", () => {
+    startBackgroundLibraryScan(page);
+  });
+
+  return page;
 }
 
 /** Fast boot path: facets + liked only (no full local track list). */
@@ -292,8 +312,16 @@ export async function loadCachedLibrary(page: LibraryPage): Promise<void> {
   timer.finish("ok");
 }
 
-/** Start a background scan; UI should listen for `library:scan-complete`. */
+/**
+ * Start a background scan. Completion is handled by the `library:scan-complete`
+ * listener; failures and a silent backend end in an error state with Retry so
+ * the status never stays on "Scanning…".
+ */
 export function startBackgroundLibraryScan(page: LibraryPage): void {
   page.setScanStatus("Scanning music library…");
-  void api.library.startLibraryScan();
+  void api.library.scanLibrary().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : "Library scan failed.";
+    devLog("scan", `background scan failed: ${message}`);
+    page.setScanError(message);
+  });
 }

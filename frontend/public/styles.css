@@ -5120,6 +5120,18 @@ img[src=''] {
     font-size: 0.9rem;
 }
 
+.library-scan-status.is-error {
+    opacity: 1;
+}
+
+.library-scan-retry {
+    margin: 0 0 var(--spacing-sm);
+}
+
+.library-scan-retry[hidden] {
+    display: none;
+}
+
 #page-library.library-local-open .library-page-toolbar {
     display: none;
 }

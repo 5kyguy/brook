@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type { LibraryFacets, Track, TrackFilter, TracksPage } from "../types";
 import { requireTauri } from "./client";
-import { onceScanComplete } from "./events";
+import { onScanComplete, onScanError, onScanProgress } from "./events";
+import { runScanAndWait } from "./scan-wait";
 
 export interface AlbumArtPayload {
   data: number[];
@@ -34,10 +35,18 @@ export async function getLibraryFacets(): Promise<LibraryFacets> {
   return invoke<LibraryFacets>("get_library_facets");
 }
 
-/** Resolves when the current or next background scan finishes. */
-export async function waitForLibraryScanComplete(): Promise<void> {
+/**
+ * Start a background scan (or join the one already running) and wait for it.
+ * Rejects with the backend's `library:scan-error` message, or with a
+ * timeout error when the backend stops sending scan events.
+ */
+export async function scanLibrary(): Promise<void> {
   requireTauri();
-  await onceScanComplete();
+  await runScanAndWait(startLibraryScan, {
+    onProgress: (handler) => onScanProgress(() => handler()),
+    onComplete: (handler) => onScanComplete(() => handler()),
+    onError: (handler) => onScanError((payload) => handler(payload.message)),
+  });
 }
 
 export async function getTracks(filter?: TrackFilter): Promise<Track[]> {

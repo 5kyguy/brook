@@ -8,9 +8,10 @@ use std::time::Instant;
 use rayon::prelude::*;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::db::{PruneRefusal, ReconcileOutcome};
 use crate::dev_log;
 use crate::metadata;
-use crate::models::{ScanCompletePayload, ScanProgressPayload, ScanResult};
+use crate::models::{ScanCompletePayload, ScanErrorPayload, ScanProgressPayload, ScanResult};
 use crate::paths;
 use crate::scanner;
 use crate::state::AppState;
@@ -142,10 +143,22 @@ pub fn perform_library_scan(app: &AppHandle, state: &AppState) -> Result<ScanRes
     dev_log::append("scan", &format!("music_root={}", music_root.display()));
 
     let walk_start = Instant::now();
-    let files = scanner::scan_files(&music_root)?;
+    let walk = scanner::scan_files(&music_root)?;
+    let walk_complete = walk.is_complete();
+    let walk_errors = walk.errors;
+    let first_walk_error = walk.first_error;
+    let files = walk.files;
     let walk_ms = walk_start.elapsed().as_millis();
     let total = files.len();
-    timer.log_step(&format!("walkdir {total} files ({walk_ms}ms)"));
+    timer.log_step(&format!(
+        "walkdir {total} files, {walk_errors} read errors ({walk_ms}ms)"
+    ));
+    if let Some(first) = first_walk_error.as_deref() {
+        dev_log::append(
+            "scan",
+            &format!("walk read errors={walk_errors} first={first}"),
+        );
+    }
 
     let mut added = 0usize;
     let mut updated = 0usize;
@@ -225,8 +238,31 @@ pub fn perform_library_scan(app: &AppHandle, state: &AppState) -> Result<ScanRes
     let upsert_ms = upsert_start.elapsed().as_millis();
 
     let prune_start = Instant::now();
-    let removed = db.delete_tracks_not_in(&scanned_ids)?;
+    let outcome = db.reconcile_seen_tracks(&scanned_ids, walk_complete)?;
+    drop(db);
     let prune_ms = prune_start.elapsed().as_millis();
+    let removed = outcome.marked_missing;
+    dev_log::append(
+        "scan",
+        &format!(
+            "reconcile seen={} active_before={} unseen={} restored={} marked_missing={} refused={:?}",
+            outcome.seen,
+            outcome.active_before,
+            outcome.unseen,
+            outcome.restored,
+            outcome.marked_missing,
+            outcome.refused
+        ),
+    );
+    if let Some(reason) = outcome.refused {
+        return Err(refusal_message(
+            reason,
+            &outcome,
+            &music_root,
+            walk_errors,
+            first_walk_error.as_deref(),
+        ));
+    }
 
     if total > 0 && progress.emits() == 0 {
         progress.advance(None);
@@ -253,6 +289,40 @@ pub fn perform_library_scan(app: &AppHandle, state: &AppState) -> Result<ScanRes
     Ok(result)
 }
 
+/// User-facing text for a scan that kept unseen tracks instead of marking them missing.
+fn refusal_message(
+    reason: PruneRefusal,
+    outcome: &ReconcileOutcome,
+    music_root: &Path,
+    walk_errors: usize,
+    first_walk_error: Option<&str>,
+) -> String {
+    let root = music_root.display();
+    match reason {
+        PruneRefusal::EmptyWalk => format!(
+            "No audio files were found in {root}. The folder may be empty or its drive unmounted, \
+             so your {} tracks, likes and playlists were kept.",
+            outcome.active_before
+        ),
+        PruneRefusal::IncompleteWalk => format!(
+            "{walk_errors} item(s) under {root} could not be read ({}). \
+             {} track(s) were not found but were kept. Fix access and rescan.",
+            first_walk_error.unwrap_or("unknown error"),
+            outcome.unseen
+        ),
+        PruneRefusal::SteepDrop => format!(
+            "{} of {} tracks were not found in {root}. They were kept in case a folder or drive \
+             is temporarily unavailable. Rescan once it is back.",
+            outcome.unseen, outcome.active_before
+        ),
+    }
+}
+
+fn emit_scan_error(app: &AppHandle, message: String) {
+    dev_log::append("scan", &format!("library:scan-error {message}"));
+    let _ = app.emit("library:scan-error", ScanErrorPayload { message });
+}
+
 /// Spawn a background scan if none is running.
 pub fn spawn_background_scan(app: AppHandle, state: &AppState) {
     if state.scan_in_progress.swap(true, Ordering::AcqRel) {
@@ -273,8 +343,8 @@ pub fn spawn_background_scan(app: AppHandle, state: &AppState) {
 
         match scan_result {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => dev_log::append("scan", &format!("background scan error: {e}")),
-            Err(e) => dev_log::append("scan", &format!("background scan join error: {e}")),
+            Ok(Err(e)) => emit_scan_error(&app, e),
+            Err(e) => emit_scan_error(&app, format!("Library scan stopped unexpectedly: {e}")),
         }
     });
 }

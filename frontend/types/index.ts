@@ -91,6 +91,10 @@ export interface ScanCompletePayload {
   trackCount: number;
 }
 
+export interface ScanErrorPayload {
+  message: string;
+}
+
 export interface FavoritesChangedPayload {
   trackId: string;
   liked: boolean;

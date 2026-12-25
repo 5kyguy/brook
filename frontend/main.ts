@@ -389,8 +389,7 @@ async function boot(): Promise<void> {
   }
 
   async function runLibraryScanAndRefresh(): Promise<void> {
-    await api.library.startLibraryScan();
-    await api.library.waitForLibraryScanComplete();
+    await api.library.scanLibrary();
     await afterLibraryScan();
   }
 
@@ -454,6 +453,16 @@ async function boot(): Promise<void> {
       await afterLibraryScan();
       libraryPage.setScanStatus("");
     })();
+  });
+
+  void api.events.onScanError((payload) => {
+    devLog("boot", `library:scan-error: ${payload.message}`);
+    scanProgressEvents = 0;
+    libraryPage.setScanError(payload.message);
+    // A refused prune still upserted new and changed files; show them.
+    void afterLibraryScan().catch((error: unknown) => {
+      devLog("boot", `refresh after scan error failed: ${String(error)}`);
+    });
   });
 
   void api.events.onFavoritesChanged(() => {

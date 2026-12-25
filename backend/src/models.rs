@@ -273,6 +273,13 @@ pub struct ScanCompletePayload {
     pub track_count: usize,
 }
 
+/// `library:scan-error`: the scan failed or refused to mark tracks missing.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanErrorPayload {
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub struct PlaybackStatePayload {
