@@ -69,6 +69,18 @@ export function isInteractiveTarget(target: EventTarget | ShortcutTarget | null)
 }
 
 /** A dismissible layer, listed topmost first. */
+/** What a Space press does: leave it to the focused control or an IME
+ *  composition, swallow auto-repeat so holding Space does not flicker
+ *  play/pause, or toggle playback. */
+export function spaceAction(event: {
+  target: EventTarget | ShortcutTarget | null;
+  isComposing?: boolean;
+  repeat?: boolean;
+}): "ignore" | "swallow" | "toggle" {
+  if (event.isComposing || isInteractiveTarget(event.target)) return "ignore";
+  return event.repeat ? "swallow" : "toggle";
+}
+
 export interface EscapeLayer {
   isOpen(): boolean;
   close(): void;
@@ -125,11 +137,13 @@ export function initKeyboardShortcuts(handlers: ShortcutHandlers): void {
     if (isTextEntryTarget(event.target)) return;
 
     switch (event.key) {
-      case " ":
-        if (isInteractiveTarget(event.target)) return;
+      case " ": {
+        const action = spaceAction(event);
+        if (action === "ignore") return;
         event.preventDefault();
-        handlers.onPlayPause();
+        if (action === "toggle") handlers.onPlayPause();
         break;
+      }
       case "ArrowRight":
         if (event.shiftKey) handlers.onNext();
         else handlers.onSeekRelative(10);

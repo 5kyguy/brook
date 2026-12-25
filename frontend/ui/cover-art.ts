@@ -8,24 +8,66 @@ export const COVER_PLACEHOLDER = "./assets/appicon.png";
  *  headers use the full image. */
 export type CoverVariant = "thumb" | "full";
 
-/** Most recent covers kept as object URLs. Older ones are revoked so a long
- *  session does not pin every cover it ever showed. Thumbs are ~5 KB each;
- *  full covers can be hundreds of KB, so far fewer of those stay. */
+/** Most recent covers kept as object URLs. Older ones are revoked once no
+ *  `<img>` shows them, so a long session does not pin every cover it ever
+ *  showed. Thumbs are ~5 KB each; full covers can be hundreds of KB, so far
+ *  fewer of those stay. */
 export const COVER_CACHE_LIMITS: Record<CoverVariant, number> = {
   thumb: 600,
   full: 24,
 };
 
+/** True while an `<img>` in the document still shows `url`. An evicted
+ *  cover that is still on screen (player bar, fullscreen, a detail header,
+ *  a row) is kept until a later sweep finds it unused. */
+function isShownInDocument(url: string): boolean {
+  if (typeof document === "undefined") return false;
+  const quoted = url.replace(/["\\]/g, "\\$&");
+  return document.querySelector(`img[src="${quoted}"]`) !== null;
+}
+
+function makeCoverCache(variant: CoverVariant): BlobUrlLru {
+  return new BlobUrlLru(
+    COVER_CACHE_LIMITS[variant],
+    (url) => URL.revokeObjectURL(url),
+    isShownInDocument,
+  );
+}
+
 // Separate URL caches per variant so a list thumb and a player full do not
 // clobber each other for the same track.
 const coverUrlCache = new Map<CoverVariant, BlobUrlLru>([
-  ["thumb", new BlobUrlLru(COVER_CACHE_LIMITS.thumb)],
-  ["full", new BlobUrlLru(COVER_CACHE_LIMITS.full)],
+  ["thumb", makeCoverCache("thumb")],
+  ["full", makeCoverCache("full")],
 ]);
 
-/** One fetch per (variant, track) at a time, so two callers never mint two
- *  object URLs for the same cover and revoke the one still loading. */
+/** One fetch per (variant, track) at a time, shared by single lookups and
+ *  list batches, so two callers never mint two object URLs for the same
+ *  cover and revoke the one the other already showed. */
 const coverRequests = new Map<string, Promise<string>>();
+
+function requestKey(variant: CoverVariant, trackId: string): string {
+  return `${variant}:${trackId}`;
+}
+
+/** Cache fetched art for `trackId`. If another request cached a cover while
+ *  this one was waiting, that URL wins and no second object URL is made. */
+function storeCover(
+  cache: BlobUrlLru,
+  trackId: string,
+  art: api.library.AlbumArtPayload | null | undefined,
+): string {
+  const existing = cache.get(trackId);
+  if (existing) return existing;
+  if (!art?.data?.length) {
+    cache.set(trackId, COVER_PLACEHOLDER);
+    return COVER_PLACEHOLDER;
+  }
+  const blob = new Blob([art.data], { type: art.mimeType });
+  const url = URL.createObjectURL(blob);
+  cache.set(trackId, url);
+  return url;
+}
 
 const MAX_CONCURRENT_COVERS = 6;
 let coversInFlight = 0;
@@ -68,40 +110,38 @@ export async function getTrackCoverUrl(
     return COVER_PLACEHOLDER;
   }
 
-  const requestKey = `${variant}:${trackId}`;
-  const inFlight = coverRequests.get(requestKey);
+  const key = requestKey(variant, trackId);
+  const inFlight = coverRequests.get(key);
   if (inFlight) return inFlight;
 
   const request = new Promise<string>((resolve) => {
     scheduleCoverTask(async () => {
+      let art: api.library.AlbumArtPayload | null = null;
       try {
-        const art =
+        art =
           variant === "thumb"
             ? await api.library.getAlbumArtThumb(trackId)
             : await api.library.getAlbumArt(trackId);
-        if (!art?.data?.length) {
-          cache.set(trackId, COVER_PLACEHOLDER);
-          resolve(COVER_PLACEHOLDER);
-          return;
-        }
-        const blob = new Blob([art.data], { type: art.mimeType });
-        const url = URL.createObjectURL(blob);
-        cache.set(trackId, url);
-        resolve(url);
       } catch {
-        cache.set(trackId, COVER_PLACEHOLDER);
-        resolve(COVER_PLACEHOLDER);
+        art = null;
       }
+      resolve(storeCover(cache, trackId, art));
     });
   }).finally(() => {
-    coverRequests.delete(requestKey);
+    coverRequests.delete(key);
   });
-  coverRequests.set(requestKey, request);
+  coverRequests.set(key, request);
   return request;
 }
 
+/** Show `url` on a row image unless the row was recycled for another track
+ *  while the cover loaded. */
+function showRowCover(img: HTMLImageElement, trackId: string, url: string): void {
+  if (img.dataset.trackId === trackId) img.src = url;
+}
+
 /** List rows use the small thumbnail, fetched in one batched IPC round-trip
- *  for all visible rows that are not already cached. */
+ *  for all visible rows that are not already cached or already loading. */
 export function applyTrackCovers(container: HTMLElement): void {
   const imgs = Array.from(
     container.querySelectorAll<HTMLImageElement>(".track-item-cover[data-track-id]"),
@@ -109,55 +149,51 @@ export function applyTrackCovers(container: HTMLElement): void {
   if (imgs.length === 0) return;
 
   const cache = coverUrlCache.get("thumb")!;
-  const need: Array<{ img: HTMLImageElement; id: string }> = [];
+  const need = new Map<string, HTMLImageElement[]>();
   for (const img of imgs) {
     const id = img.dataset.trackId;
     if (!id) continue;
     const cached = cache.get(id);
     if (cached) {
       img.src = cached;
-    } else {
-      need.push({ img, id });
+      continue;
     }
+    // A single lookup or an earlier batch is already fetching this cover:
+    // wait for its URL instead of minting a rival one.
+    const inFlight = coverRequests.get(requestKey("thumb", id));
+    if (inFlight) {
+      void inFlight.then((url) => showRowCover(img, id, url));
+      continue;
+    }
+    const rows = need.get(id);
+    if (rows) rows.push(img);
+    else need.set(id, [img]);
   }
-  if (need.length === 0) return;
+  if (need.size === 0) return;
 
-  // Dedupe ids (several rows can share an album cover).
-  const uniqueIds = Array.from(new Set(need.map((n) => n.id)));
+  // Several rows can share an album cover, so fetch each id once.
+  const uniqueIds = Array.from(need.keys());
+  const settle = new Map<string, (url: string) => void>();
+  for (const id of uniqueIds) {
+    const key = requestKey("thumb", id);
+    const request = new Promise<string>((resolve) => settle.set(id, resolve)).finally(() => {
+      coverRequests.delete(key);
+    });
+    coverRequests.set(key, request);
+  }
 
   scheduleCoverTask(async () => {
-    let items;
+    let byId = new Map<string, api.library.AlbumArtPayload | null>();
     try {
-      items = await api.library.getAlbumArtBatch(uniqueIds);
+      const items = await api.library.getAlbumArtBatch(uniqueIds);
+      byId = new Map(items.map((i) => [i.id, i.art]));
     } catch {
-      for (const n of need) {
-        cache.set(n.id, COVER_PLACEHOLDER);
-        n.img.src = COVER_PLACEHOLDER;
-      }
-      return;
+      // Every id falls back to the placeholder below.
     }
-    const byId = new Map(items.map((i) => [i.id, i.art]));
-    // Rows that share a cover (or that another batch already resolved) reuse
-    // one object URL instead of minting another, which would replace and
-    // revoke the first while it may still be loading.
-    const minted = new Map<string, string>();
-    for (const n of need) {
-      const shared = minted.get(n.id) ?? cache.get(n.id);
-      if (shared) {
-        n.img.src = shared;
-        continue;
-      }
-      const art = byId.get(n.id);
-      if (!art?.data?.length) {
-        cache.set(n.id, COVER_PLACEHOLDER);
-        n.img.src = COVER_PLACEHOLDER;
-        continue;
-      }
-      const blob = new Blob([art.data], { type: art.mimeType });
-      const url = URL.createObjectURL(blob);
-      cache.set(n.id, url);
-      n.img.src = url;
-      minted.set(n.id, url);
+    for (const [id, rows] of need) {
+      const url = storeCover(cache, id, byId.get(id));
+      for (const img of rows) showRowCover(img, id, url);
+      settle.get(id)?.(url);
     }
   });
 }
