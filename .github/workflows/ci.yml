@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Require committed lockfile
+        run: |
+          if [ ! -f bun.lock ]; then
+            echo "::error::bun.lock is missing; commit it and drop 'bun.lock' from .gitignore"
+            exit 1
+          fi
+      - run: bun install --frozen-lockfile
+      - name: Typecheck (bun run lint)
+        run: bun run lint
+      - name: Frontend tests
+        run: bun test
+      - name: Frontend build
+        run: bun run build
+
+  rust:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: backend
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev
+      - run: cargo fmt --manifest-path backend/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path backend/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path backend/Cargo.toml --workspace --locked
+
+  scripts:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bash -n
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+      - name: shellcheck (project scripts)
+        run: shellcheck scripts/install.sh scripts/uninstall.sh scripts/clean-dev.sh
+      - name: shellcheck (vendored linuxdeploy GTK plugin, warnings only)
+        run: shellcheck scripts/linuxdeploy-plugin-gtk.sh || true
+
+  versions:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Versions agree across manifests
+        run: |
+          pkg="$(jq -r .version package.json)"
+          conf="$(jq -r .version backend/tauri.conf.json)"
+          cargo="$(awk -F'"' '/^version/ { print $2; exit }' backend/Cargo.toml)"
+          lock="$(awk '/^name = "brook"$/ { getline; gsub(/"/, "", $3); print $3; exit }' backend/Cargo.lock)"
+          echo "package.json=$pkg tauri.conf.json=$conf Cargo.toml=$cargo Cargo.lock=$lock"
+          if [ "$pkg" != "$conf" ] || [ "$pkg" != "$cargo" ] || [ "$pkg" != "$lock" ]; then
+            echo "::error::version mismatch across package.json, backend/tauri.conf.json, backend/Cargo.toml, backend/Cargo.lock"
+            exit 1
+          fi
+          if ! grep -Eq "^## \[?v?${pkg}\]?( |$)" CHANGELOG.md; then
+            echo "::warning::CHANGELOG.md has no '## $pkg' section"
+          fi
+
+  markdown:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: |
+            **/*.md
+            !node_modules/**
