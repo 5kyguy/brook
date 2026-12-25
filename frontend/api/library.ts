@@ -2,11 +2,19 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type { LibraryFacets, Track, TrackFilter, TracksPage } from "../types";
 import { requireTauri } from "./client";
+import { decodeCoverBatch, sniffImageMime, toCoverBytes, type RawCoverBytes } from "./cover-bytes";
 import { onceScanComplete } from "./events";
 
 export interface AlbumArtPayload {
-  data: number[];
+  data: Uint8Array<ArrayBuffer>;
   mimeType: string;
+}
+
+/** Cover commands answer with raw bytes; an empty body means no cover. */
+function toAlbumArt(raw: RawCoverBytes): AlbumArtPayload | null {
+  const data = toCoverBytes(raw);
+  if (data.byteLength === 0) return null;
+  return { data, mimeType: sniffImageMime(data) };
 }
 
 export async function getMusicRoot(): Promise<string> {
@@ -64,13 +72,13 @@ export async function getTrack(id: string): Promise<Track> {
 
 export async function getAlbumArt(id: string): Promise<AlbumArtPayload | null> {
   requireTauri();
-  return invoke<AlbumArtPayload | null>("get_album_art", { id });
+  return toAlbumArt(await invoke<RawCoverBytes>("get_album_art", { id }));
 }
 
 /** Small (96px) list thumbnail. Cheaper over IPC than the full cover. */
 export async function getAlbumArtThumb(id: string): Promise<AlbumArtPayload | null> {
   requireTauri();
-  return invoke<AlbumArtPayload | null>("get_album_art_thumb", { id });
+  return toAlbumArt(await invoke<RawCoverBytes>("get_album_art_thumb", { id }));
 }
 
 export interface AlbumArtBatchItem {
@@ -81,7 +89,11 @@ export interface AlbumArtBatchItem {
 /** Resolve list thumbnails for many ids in one IPC round-trip. */
 export async function getAlbumArtBatch(ids: string[]): Promise<AlbumArtBatchItem[]> {
   requireTauri();
-  return invoke<AlbumArtBatchItem[]>("get_album_art_batch", { ids });
+  const raw = await invoke<RawCoverBytes>("get_album_art_batch", { ids });
+  return decodeCoverBatch(raw, ids.length).map((data, index) => ({
+    id: ids[index],
+    art: data ? { data, mimeType: sniffImageMime(data) } : null,
+  }));
 }
 
 export async function getFavorites(): Promise<Track[]> {

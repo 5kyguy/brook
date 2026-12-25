@@ -373,18 +373,13 @@ fn map_status(status: BrookStatus) -> PlaybackStatus {
     }
 }
 
-/// Resolve a `file://` URL for the cached cover of `track_id`, if any.
-fn cover_url_for(covers_dir: &PathBuf, track_id: &str) -> String {
-    let key = track_id.replace('/', "__");
-    for ext in ["jpg", "jpeg", "png", "webp"] {
-        let path = covers_dir.join(format!("{key}.{ext}"));
-        if path.is_file() {
-            if let Ok(url) = path_to_file_url(&path) {
-                return url;
-            }
-        }
-    }
-    String::new()
+/// Resolve a `file://` URL for the cached cover of `track_id`, if any. Uses
+/// the cover cache's own key and extension list so GIF/BMP/TIFF covers and
+/// the SHA-256 file names resolve the same way the cache writes them.
+fn cover_url_for(covers_dir: &std::path::Path, track_id: &str) -> String {
+    crate::cover_art::cached_cover_path(covers_dir, track_id)
+        .and_then(|path| path_to_file_url(&path).ok())
+        .unwrap_or_default()
 }
 
 fn path_to_file_url(path: &std::path::Path) -> Result<String, ()> {

@@ -1,4 +1,5 @@
 pub mod charts;
+mod dates;
 pub mod stats;
 
 use std::path::Path;
@@ -429,7 +430,7 @@ impl Database {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{query}%");
+        let pattern = like_contains(query);
         let mut stmt = self
             .conn
             .prepare(
@@ -438,7 +439,8 @@ impl Database {
                         COALESCE(artist, ''),
                         COALESCE(album, '')
                  FROM tracks
-                 WHERE title LIKE ?1 OR artist LIKE ?1 OR album LIKE ?1 OR id LIKE ?1
+                 WHERE title LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\'
+                    OR album LIKE ?1 ESCAPE '\\' OR id LIKE ?1 ESCAPE '\\'
                  ORDER BY title COLLATE NOCASE ASC, id ASC
                  LIMIT 12",
             )
@@ -459,7 +461,7 @@ impl Database {
 
     fn search_playlists(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
         let query = query.trim();
-        let pattern = format!("%{query}%");
+        let pattern = like_contains(query);
         let sql = if query.is_empty() {
             "SELECT id, name FROM playlists
              ORDER BY
@@ -474,7 +476,7 @@ impl Database {
              LIMIT 8"
         } else {
             "SELECT id, name FROM playlists
-             WHERE name LIKE ?1
+             WHERE name LIKE ?1 ESCAPE '\\'
              ORDER BY
                CASE kind
                  WHEN 'weekly_top' THEN 1
@@ -536,9 +538,10 @@ impl Database {
             .filter(|q| !q.is_empty())
         {
             sql.push_str(
-                " AND (t.title LIKE ? OR t.artist LIKE ? OR t.album LIKE ? OR t.id LIKE ?)",
+                " AND (t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' \
+                 OR t.album LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')",
             );
-            let pattern = format!("%{query}%");
+            let pattern = like_contains(query);
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
@@ -559,7 +562,8 @@ impl Database {
             "dateAdded" | "date_added" => format!("t.scanned_at {sort_dir}"),
             _ => format!("t.title COLLATE NOCASE {sort_dir}"),
         };
-        sql.push_str(&format!(" ORDER BY {order_by}"));
+        // `t.id` is unique, so equal sort keys still page in a stable order.
+        sql.push_str(&format!(" ORDER BY {order_by}, t.id ASC"));
 
         if let Some(limit) = filter.limit {
             let limit = limit.max(0) as i64;
@@ -627,9 +631,10 @@ impl Database {
             .filter(|q| !q.is_empty())
         {
             sql.push_str(
-                " AND (t.title LIKE ? OR t.artist LIKE ? OR t.album LIKE ? OR t.id LIKE ?)",
+                " AND (t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' \
+                 OR t.album LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')",
             );
-            let pattern = format!("%{query}%");
+            let pattern = like_contains(query);
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
@@ -782,6 +787,8 @@ impl Database {
         name: &str,
         config: &SmartPlaylistConfig,
     ) -> Result<Playlist, String> {
+        let name = validate_playlist_name(name)?;
+        validate_smart_playlist_config(config)?;
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
@@ -802,7 +809,7 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Playlist {
             id,
-            name: name.to_string(),
+            name,
             created_at: now,
             updated_at: now,
             track_count: 0,
@@ -817,6 +824,10 @@ impl Database {
         config: Option<&SmartPlaylistConfig>,
     ) -> Result<Playlist, String> {
         self.ensure_user_playlist(id)?;
+        let name = name.map(validate_playlist_name).transpose()?;
+        if let Some(config) = config {
+            validate_smart_playlist_config(config)?;
+        }
         let now = now_ms();
         let tx = self
             .conn
@@ -1167,6 +1178,164 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+const MS_PER_DAY: i64 = 86_400_000;
+const MAX_PLAYLIST_NAME_CHARS: usize = 200;
+const MAX_SMART_RULES: usize = 50;
+const MAX_SMART_RULE_VALUE_CHARS: usize = 500;
+const MAX_SMART_LIMIT: i64 = 100_000;
+const MAX_SMART_WITHIN_DAYS: i64 = 100 * 366;
+const SMART_SORT_KEYS: [&str; 12] = [
+    "title",
+    "artist",
+    "album",
+    "genre",
+    "year",
+    "duration",
+    "playcount",
+    "play_count",
+    "lastplayed",
+    "last_played",
+    "dateadded",
+    "date_added",
+];
+
+/// Escape the SQLite `LIKE` wildcards (`%`, `_`) and the escape character
+/// itself, for use with `LIKE ? ESCAPE '\'`.
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A `LIKE ... ESCAPE '\'` pattern matching `raw` literally anywhere.
+fn like_contains(raw: &str) -> String {
+    format!("%{}%", escape_like(raw))
+}
+
+/// Epoch ms `days` days before `now`, saturating instead of overflowing on
+/// huge or hostile day counts. Negative counts are treated as zero.
+fn within_days_cutoff(now: i64, days: i64) -> i64 {
+    now.saturating_sub(days.max(0).saturating_mul(MS_PER_DAY))
+}
+
+/// Trimmed playlist name, or an error when it is blank or too long.
+fn validate_playlist_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Playlist name cannot be empty".into());
+    }
+    if trimmed.chars().count() > MAX_PLAYLIST_NAME_CHARS {
+        return Err(format!(
+            "Playlist name is too long (max {MAX_PLAYLIST_NAME_CHARS} characters)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Reject a smart playlist config the evaluator cannot honour: unknown
+/// fields or operators, values that do not parse for their field, an unknown
+/// sort, or a limit outside `1..=MAX_SMART_LIMIT`. Blank rule values stay
+/// allowed because the editor saves incomplete rows and evaluation skips them.
+fn validate_smart_playlist_config(config: &SmartPlaylistConfig) -> Result<(), String> {
+    if config.rules.len() > MAX_SMART_RULES {
+        return Err(format!(
+            "Too many smart playlist rules (max {MAX_SMART_RULES})"
+        ));
+    }
+    for (index, rule) in config.rules.iter().enumerate() {
+        validate_smart_rule(rule).map_err(|e| format!("Rule {}: {e}", index + 1))?;
+    }
+    if let Some(sort_by) = &config.sort_by {
+        let key = sort_by.trim().to_ascii_lowercase();
+        if !key.is_empty() && !SMART_SORT_KEYS.contains(&key.as_str()) {
+            return Err(format!("Unknown smart playlist sort: {sort_by:?}"));
+        }
+    }
+    if let Some(sort_order) = &config.sort_order {
+        let order = sort_order.trim();
+        if !order.is_empty()
+            && !order.eq_ignore_ascii_case("asc")
+            && !order.eq_ignore_ascii_case("desc")
+        {
+            return Err(format!("Unknown smart playlist sort order: {sort_order:?}"));
+        }
+    }
+    if let Some(limit) = config.limit {
+        if !(1..=MAX_SMART_LIMIT).contains(&limit) {
+            return Err(format!(
+                "Smart playlist limit must be between 1 and {MAX_SMART_LIMIT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_smart_rule(rule: &crate::models::SmartPlaylistRule) -> Result<(), String> {
+    let field = rule.field.trim().to_ascii_lowercase();
+    let op = rule.op.trim().to_ascii_lowercase();
+    let raw = rule.value.trim();
+
+    if rule.value.chars().count() > MAX_SMART_RULE_VALUE_CHARS {
+        return Err(format!(
+            "value is too long (max {MAX_SMART_RULE_VALUE_CHARS} characters)"
+        ));
+    }
+
+    let ops: &[&str] = match field.as_str() {
+        "title" | "artist" | "album" | "genre" => &[
+            "is",
+            "equals",
+            "contains",
+            "startswith",
+            "starts_with",
+            "endswith",
+            "ends_with",
+        ],
+        "year" | "duration" | "playcount" | "play_count" => {
+            &["is", "equals", "eq", "gt", "lt", "gte", "lte"]
+        }
+        "liked" | "haslyrics" | "has_lyrics" => &["is", "equals"],
+        "lastplayed" | "last_played" => &["withindays", "within_days", "never"],
+        _ => return Err(format!("unknown field {:?}", rule.field)),
+    };
+    if !ops.contains(&op.as_str()) {
+        return Err(format!(
+            "operator {:?} is not valid for {:?}",
+            rule.op, rule.field
+        ));
+    }
+    if raw.is_empty() || op == "never" {
+        return Ok(());
+    }
+
+    match field.as_str() {
+        "year" | "playcount" | "play_count" => raw
+            .parse::<i64>()
+            .map(|_| ())
+            .map_err(|_| format!("{:?} expects a whole number", rule.field)),
+        "duration" => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(()),
+            _ => Err(format!("{:?} expects a number", rule.field)),
+        },
+        "liked" | "haslyrics" | "has_lyrics" => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "false" | "0" | "no" => Ok(()),
+            _ => Err(format!("{:?} expects true or false", rule.field)),
+        },
+        "lastplayed" | "last_played" => match raw.parse::<i64>() {
+            Ok(days) if (0..=MAX_SMART_WITHIN_DAYS).contains(&days) => Ok(()),
+            _ => Err(format!(
+                "days must be a whole number between 0 and {MAX_SMART_WITHIN_DAYS}"
+            )),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// Build the WHERE fragment and bind value for one smart playlist rule.
 /// Returns `None` for an unsupported field/op or a value that does not parse
 /// for the field's type, so the caller can skip it without failing the whole
@@ -1190,15 +1359,15 @@ fn smart_rule_fragment(
     if !text_col.is_empty() {
         let fragment = match op.as_str() {
             "is" | "equals" => format!("{text_col} = ?"),
-            "contains" => format!("{text_col} LIKE ?"),
-            "startswith" | "starts_with" => format!("{text_col} LIKE ?"),
-            "endswith" | "ends_with" => format!("{text_col} LIKE ?"),
+            "contains" | "startswith" | "starts_with" | "endswith" | "ends_with" => {
+                format!("{text_col} LIKE ? ESCAPE '\\'")
+            }
             _ => return None,
         };
         let pattern = match op.as_str() {
-            "contains" => format!("%{raw}%"),
-            "startswith" | "starts_with" => format!("{raw}%"),
-            "endswith" | "ends_with" => format!("%{raw}"),
+            "contains" => like_contains(raw),
+            "startswith" | "starts_with" => format!("{}%", escape_like(raw)),
+            "endswith" | "ends_with" => format!("%{}", escape_like(raw)),
             _ => raw.to_string(),
         };
         return Some((fragment, Some(Value::Text(pattern))));
@@ -1263,7 +1432,7 @@ fn smart_rule_fragment(
         "lastplayed" | "last_played" => match op.as_str() {
             "withindays" | "within_days" => {
                 let days: i64 = raw.parse().ok()?;
-                let cutoff = now_ms() - days * 86_400_000;
+                let cutoff = within_days_cutoff(now_ms(), days);
                 Some((
                     "s.last_played_at IS NOT NULL AND s.last_played_at >= ?".to_string(),
                     Some(Value::Integer(cutoff)),
@@ -1296,7 +1465,7 @@ fn smart_order_by(sort_by: Option<&str>, sort_order: Option<&str>) -> String {
         Some("dateadded") | Some("date_added") => "t.scanned_at",
         _ => "t.title COLLATE NOCASE",
     };
-    format!("{col} {sort_dir}")
+    format!("{col} {sort_dir}, t.id ASC")
 }
 
 #[cfg(test)]
@@ -1684,6 +1853,268 @@ mod tests {
         assert!(db.get_resume_state().unwrap().is_none());
         assert!(db.get_track("song.flac").unwrap().is_favorite);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_db() -> (std::path::PathBuf, Database) {
+        let dir = std::env::temp_dir().join(format!("brook-db-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        (dir, db)
+    }
+
+    fn insert_track(db: &mut Database, id: &str, title: &str, artist: Option<&str>) {
+        let file = ScannedFile {
+            id: id.into(),
+            relative_path: id.into(),
+            absolute_path: format!("/music/{id}"),
+            extension: "flac".into(),
+            file_size: 1,
+            modified_ms: 1,
+            has_lrc: false,
+            lrc_path: None,
+        };
+        let meta = TrackMetadata {
+            title: Some(title.into()),
+            artist: artist.map(Into::into),
+            album: None,
+            genre: None,
+            year: None,
+            duration_secs: None,
+            embedded_lyrics: None,
+            replay_gain_track_db: None,
+            replay_gain_track_peak: None,
+        };
+        db.upsert_track(&file, &meta).unwrap();
+    }
+
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("plain"), "plain");
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("c:\\x"), "c:\\\\x");
+        assert_eq!(like_contains("_%"), "%\\_\\%%");
+    }
+
+    #[test]
+    fn track_search_treats_wildcards_literally() {
+        use crate::models::TrackFilter;
+
+        let (dir, mut db) = temp_db();
+        insert_track(&mut db, "a.flac", "100% Pure", None);
+        insert_track(&mut db, "b.flac", "1000 Pure", None);
+        insert_track(&mut db, "c.flac", "snake_case", None);
+        insert_track(&mut db, "d.flac", "snakeXcase", None);
+        insert_track(&mut db, "e.flac", "back\\slash", None);
+
+        let search = |q: &str| {
+            let filter = TrackFilter {
+                query: Some(q.into()),
+                ..Default::default()
+            };
+            let ids: Vec<String> = db
+                .get_tracks(Some(&filter))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(db.get_tracks_count(Some(&filter)).unwrap(), ids.len());
+            ids
+        };
+        assert_eq!(search("100%"), vec!["a.flac"]);
+        assert_eq!(search("e_c"), vec!["c.flac"]);
+        assert_eq!(search("k\\s"), vec!["e.flac"]);
+
+        let hits: serde_json::Value =
+            serde_json::from_str(&db.search_library_json("_c").unwrap()).unwrap();
+        let tracks = hits["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["id"], "c.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_text_rules_treat_wildcards_literally() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let (dir, mut db) = temp_db();
+        insert_track(&mut db, "a.flac", "a", Some("50% Off"));
+        insert_track(&mut db, "b.flac", "b", Some("50 Cent"));
+        let config = SmartPlaylistConfig {
+            rules: vec![SmartPlaylistRule {
+                field: "artist".into(),
+                op: "startsWith".into(),
+                value: "50%".into(),
+            }],
+            ..Default::default()
+        };
+        let tracks = db.evaluate_smart_playlist(&config).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "a.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_tracks_breaks_sort_ties_by_id_for_stable_pages() {
+        use crate::models::TrackFilter;
+
+        let (dir, mut db) = temp_db();
+        for id in ["d.flac", "b.flac", "a.flac", "c.flac", "e.flac"] {
+            insert_track(&mut db, id, "Same Title", None);
+        }
+        let page = |offset: i64, order: &str| {
+            let filter = TrackFilter {
+                sort_order: Some(order.into()),
+                limit: Some(2),
+                offset: Some(offset),
+                ..Default::default()
+            };
+            db.get_tracks(Some(&filter))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        let mut all = Vec::new();
+        for offset in [0, 2, 4] {
+            all.extend(page(offset, "asc"));
+        }
+        assert_eq!(all, vec!["a.flac", "b.flac", "c.flac", "d.flac", "e.flac"]);
+        assert_eq!(page(0, "desc"), vec!["a.flac", "b.flac"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn within_days_cutoff_saturates_instead_of_overflowing() {
+        let now = 1_766_000_000_000;
+        assert_eq!(within_days_cutoff(now, 1), now - MS_PER_DAY);
+        assert_eq!(within_days_cutoff(now, 0), now);
+        assert_eq!(within_days_cutoff(now, -5), now);
+        assert_eq!(within_days_cutoff(now, i64::MAX), now - i64::MAX);
+        assert_eq!(within_days_cutoff(i64::MIN, 1), i64::MIN);
+
+        let rule = crate::models::SmartPlaylistRule {
+            field: "lastPlayed".into(),
+            op: "withinDays".into(),
+            value: i64::MAX.to_string(),
+        };
+        assert!(smart_rule_fragment(&rule).is_some());
+    }
+
+    #[test]
+    fn smart_playlist_validation_rejects_bad_input() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let rule = |field: &str, op: &str, value: &str| SmartPlaylistRule {
+            field: field.into(),
+            op: op.into(),
+            value: value.into(),
+        };
+        let config = |rules: Vec<SmartPlaylistRule>| SmartPlaylistConfig {
+            rules,
+            ..Default::default()
+        };
+
+        assert_eq!(validate_playlist_name("  Mix  ").unwrap(), "Mix");
+        assert!(validate_playlist_name("   ").is_err());
+        assert!(validate_playlist_name(&"x".repeat(MAX_PLAYLIST_NAME_CHARS + 1)).is_err());
+
+        // Everything the editor can produce is accepted, including blank rows.
+        let editor = config(vec![
+            rule("artist", "contains", ""),
+            rule("title", "startsWith", "Intro"),
+            rule("year", "gte", "1999"),
+            rule("duration", "lt", "240.5"),
+            rule("playCount", "eq", "3"),
+            rule("liked", "is", "true"),
+            rule("hasLyrics", "is", "false"),
+            rule("lastPlayed", "withinDays", "30"),
+            rule("lastPlayed", "never", ""),
+            rule("year", "eq", ""),
+        ]);
+        assert!(validate_smart_playlist_config(&editor).is_ok());
+        let sorted = SmartPlaylistConfig {
+            sort_by: Some("playCount".into()),
+            sort_order: Some("desc".into()),
+            limit: Some(25),
+            ..editor.clone()
+        };
+        assert!(validate_smart_playlist_config(&sorted).is_ok());
+
+        for bad in [
+            rule("bitrate", "is", "320"),
+            rule("artist", "gt", "a"),
+            rule("year", "contains", "19"),
+            rule("year", "eq", "nineteen"),
+            rule("duration", "gt", "NaN"),
+            rule("liked", "is", "maybe"),
+            rule("lastPlayed", "withinDays", "-1"),
+            rule("lastPlayed", "withinDays", "9223372036854775807"),
+            rule("title", "is", &"x".repeat(MAX_SMART_RULE_VALUE_CHARS + 1)),
+        ] {
+            assert!(
+                validate_smart_playlist_config(&config(vec![bad.clone()])).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+
+        let too_many = config(vec![rule("artist", "contains", "a"); MAX_SMART_RULES + 1]);
+        assert!(validate_smart_playlist_config(&too_many).is_err());
+        for (sort_by, sort_order, limit) in [
+            (Some("bitrate"), None, None),
+            (None, Some("sideways"), None),
+            (None, None, Some(0)),
+            (None, None, Some(-1)),
+            (None, None, Some(MAX_SMART_LIMIT + 1)),
+        ] {
+            let bad = SmartPlaylistConfig {
+                rules: Vec::new(),
+                sort_by: sort_by.map(Into::into),
+                sort_order: sort_order.map(Into::into),
+                limit,
+            };
+            assert!(
+                validate_smart_playlist_config(&bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_smart_playlist_validates_and_trims_name() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let (dir, db) = temp_db();
+        let created = db
+            .create_smart_playlist("  Recent  ", &SmartPlaylistConfig::default())
+            .unwrap();
+        assert_eq!(created.name, "Recent");
+        assert!(db
+            .create_smart_playlist(" ", &SmartPlaylistConfig::default())
+            .is_err());
+
+        assert!(db
+            .update_smart_playlist(&created.id, Some("  "), None)
+            .is_err());
+        let bad = SmartPlaylistConfig {
+            rules: vec![SmartPlaylistRule {
+                field: "nope".into(),
+                op: "is".into(),
+                value: "x".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(db
+            .update_smart_playlist(&created.id, None, Some(&bad))
+            .is_err());
+        // A rejected update leaves the stored playlist untouched.
+        assert_eq!(db.get_playlist_by_id(&created.id).unwrap().name, "Recent");
+
+        let renamed = db
+            .update_smart_playlist(&created.id, Some("  Fresh  "), None)
+            .unwrap();
+        assert_eq!(renamed.name, "Fresh");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

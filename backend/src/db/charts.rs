@@ -1,6 +1,7 @@
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate};
 use rusqlite::params;
 
+use super::dates::{local_day_start_ms, local_year_bounds};
 use super::Database;
 use crate::models::PlaylistKind;
 
@@ -52,8 +53,10 @@ impl Database {
         let now = super::now_ms();
         let week_start = now - MS_WEEK;
         let month_start = now - MS_MONTH;
-        let (q_start, q_end) = quarter_bounds(today);
-        let (y_start, y_end) = year_bounds(today.year());
+        let (q_start, q_end) =
+            quarter_bounds(today).ok_or_else(|| format!("Quarter out of range: {today}"))?;
+        let (y_start, y_end) = local_year_bounds(today.year())
+            .ok_or_else(|| format!("Year out of range: {}", today.year()))?;
 
         self.ensure_chart_playlist(ID_WEEKLY_TOP, "Weekly Top 25", PlaylistKind::WeeklyTop)?;
         self.ensure_chart_playlist(ID_MONTHLY_TOP, "Monthly Top 50", PlaylistKind::MonthlyTop)?;
@@ -157,27 +160,37 @@ fn quarterly_playlist_name(date: NaiveDate) -> String {
     format!("Q{q} {} Top 100", date.year())
 }
 
-fn quarter_bounds(date: NaiveDate) -> (i64, i64) {
+fn quarter_bounds(date: NaiveDate) -> Option<(i64, i64)> {
     let q = (date.month() - 1) / 3;
     let start_month = q * 3 + 1;
-    let start = NaiveDate::from_ymd_opt(date.year(), start_month, 1).unwrap();
+    let start = NaiveDate::from_ymd_opt(date.year(), start_month, 1)?;
     let end = if start_month == 10 {
-        NaiveDate::from_ymd_opt(date.year() + 1, 1, 1).unwrap()
+        NaiveDate::from_ymd_opt(date.year().checked_add(1)?, 1, 1)?
     } else {
-        NaiveDate::from_ymd_opt(date.year(), start_month + 3, 1).unwrap()
+        NaiveDate::from_ymd_opt(date.year(), start_month + 3, 1)?
     };
-    (date_to_ms(start), date_to_ms(end))
+    Some((local_day_start_ms(start), local_day_start_ms(end)))
 }
 
-fn year_bounds(year: i32) -> (i64, i64) {
-    let start = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
-    let end = NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap();
-    (date_to_ms(start), date_to_ms(end))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn date_to_ms(date: NaiveDate) -> i64 {
-    Local
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-        .unwrap()
-        .timestamp_millis()
+    #[test]
+    fn quarter_bounds_cover_each_quarter_without_panicking() {
+        for month in 1..=12 {
+            let day = NaiveDate::from_ymd_opt(2026, month, 15).unwrap();
+            let (start, end) = quarter_bounds(day).unwrap();
+            assert!(start < end);
+        }
+        let q4 = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let (_, end) = quarter_bounds(q4).unwrap();
+        let next_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(end, local_day_start_ms(next_year));
+    }
+
+    #[test]
+    fn quarter_bounds_reject_the_last_representable_year() {
+        assert!(quarter_bounds(NaiveDate::MAX).is_none());
+    }
 }
