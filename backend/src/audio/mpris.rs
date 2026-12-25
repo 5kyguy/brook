@@ -11,7 +11,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use mpris_server::{Metadata, PlaybackStatus, Player, Time, TrackId};
@@ -374,7 +374,7 @@ fn map_status(status: BrookStatus) -> PlaybackStatus {
 }
 
 /// Resolve a `file://` URL for the cached cover of `track_id`, if any.
-fn cover_url_for(covers_dir: &PathBuf, track_id: &str) -> String {
+fn cover_url_for(covers_dir: &Path, track_id: &str) -> String {
     let key = track_id.replace('/', "__");
     for ext in ["jpg", "jpeg", "png", "webp"] {
         let path = covers_dir.join(format!("{key}.{ext}"));

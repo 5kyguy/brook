@@ -335,7 +335,7 @@ fn spawn_decoder(
                         return;
                     }
                     Err(SymphoniaError::ResetRequired) => {
-                        let _ = decoder.reset();
+                        decoder.reset();
                         continue;
                     }
                     Err(e) => {

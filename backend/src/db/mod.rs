@@ -562,10 +562,10 @@ impl Database {
         sql.push_str(&format!(" ORDER BY {order_by}"));
 
         if let Some(limit) = filter.limit {
-            let limit = limit.max(0) as i64;
+            let limit = limit.max(0);
             sql.push_str(" LIMIT ? OFFSET ?");
             bind.push(limit.into());
-            let offset = filter.offset.unwrap_or(0).max(0) as i64;
+            let offset = filter.offset.unwrap_or(0).max(0);
             bind.push(offset.into());
         }
 
@@ -574,7 +574,7 @@ impl Database {
         fn collect_tracks(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Track>, String> {
             let mut tracks = Vec::new();
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let track_row = map_track_row(&row).map_err(|e| e.to_string())?;
+                let track_row = map_track_row(row).map_err(|e| e.to_string())?;
                 let is_favorite: i32 = row.get(15).map_err(|e| e.to_string())?;
                 tracks.push(row_to_track(track_row, is_favorite != 0));
             }
@@ -888,7 +888,7 @@ impl Database {
         sql.push_str(&format!(" ORDER BY {order_by}"));
 
         if let Some(limit) = config.limit {
-            let limit = limit.max(0) as i64;
+            let limit = limit.max(0);
             sql.push_str(" LIMIT ?");
             bind.push(limit.into());
         }
@@ -902,7 +902,7 @@ impl Database {
         let mut tracks = Vec::new();
         let mut rows = rows;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let track_row = map_track_row(&row).map_err(|e| e.to_string())?;
+            let track_row = map_track_row(row).map_err(|e| e.to_string())?;
             let is_favorite: i32 = row.get(15).map_err(|e| e.to_string())?;
             tracks.push(row_to_track(track_row, is_favorite != 0));
         }
