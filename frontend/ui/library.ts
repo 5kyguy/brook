@@ -3,7 +3,8 @@ import { DevTimer, devLog } from "../api/dev-log";
 import type { Track } from "../types";
 import { applyTrackCovers, COVER_PLACEHOLDER } from "./cover-art";
 import { filterStateToQuery, initFilterBar, type FilterBar } from "./filters";
-import { trackArtist, trackLabel } from "./dom";
+import { escapeHtml, isActivationKey, trackArtist, trackLabel } from "./dom";
+import { renderListState } from "./states";
 import { renderTrackList } from "./track-list";
 import { VirtualTrackList } from "./virtual-list";
 import { wireInPageSearch } from "./search";
@@ -38,13 +39,6 @@ function setLocalPanelOpen(open: boolean): void {
   document.getElementById("page-library")?.classList.toggle("library-local-open", open);
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 function renderLikedGrid(
   container: HTMLElement,
@@ -53,22 +47,23 @@ function renderLikedGrid(
     onPlay: (track: Track, queue?: Track[]) => void;
     onToggleFavorite: (track: Track) => void;
     playingTrackId: string | null;
+    emptyMessage?: string;
   },
 ): void {
   if (tracks.length === 0) {
-    container.innerHTML = '<p class="placeholder-text">No liked tracks yet.</p>';
+    renderListState(container, { kind: "empty", message: options.emptyMessage ?? "No liked tracks yet." });
     return;
   }
 
-  container.innerHTML = `<div class="library-liked-grid">${tracks
+  container.innerHTML = `<div class="library-liked-grid" role="list">${tracks
     .map((track) => {
       const isPlaying = options.playingTrackId === track.id;
       const title = escapeHtml(trackLabel(track));
       const artist = escapeHtml(trackArtist(track));
       return `
-        <div class="library-liked-grid-item${isPlaying ? " playing" : ""}" data-track-id="${escapeHtml(track.id)}">
+        <div class="library-liked-grid-item${isPlaying ? " playing" : ""}" data-track-id="${escapeHtml(track.id)}" role="listitem" tabindex="0" aria-label="Play ${title} by ${artist}">
           <img class="library-liked-grid-cover" data-track-id="${escapeHtml(track.id)}" src="${COVER_PLACEHOLDER}" alt="" loading="lazy" />
-          <button type="button" class="library-liked-grid-like like-btn${track.isFavorite ? " active" : ""}" title="${track.isFavorite ? "Unlike" : "Like"}">
+          <button type="button" class="library-liked-grid-like like-btn${track.isFavorite ? " active" : ""}" title="${track.isFavorite ? "Remove from Favorites" : "Save to Favorites"}" aria-label="${track.isFavorite ? "Remove" : "Save"} ${title} ${track.isFavorite ? "from" : "to"} Favorites" aria-pressed="${track.isFavorite ? "true" : "false"}">
             ${track.isFavorite ? SVG_HEART_FILLED(18) : SVG_HEART(18)}
           </button>
           <div class="library-liked-grid-meta">
@@ -89,6 +84,12 @@ function renderLikedGrid(
 
     item.addEventListener("click", (event) => {
       if ((event.target as HTMLElement).closest(".library-liked-grid-like")) return;
+      options.onPlay(track, tracks);
+    });
+
+    item.addEventListener("keydown", (event) => {
+      if (event.target !== item || !isActivationKey(event)) return;
+      event.preventDefault();
       options.onPlay(track, tracks);
     });
 
@@ -146,6 +147,8 @@ export function initLibraryPage(
   const syncLikedViewButtons = () => {
     likedListBtn?.classList.toggle("active", likedView === "list");
     likedGridBtn?.classList.toggle("active", likedView === "grid");
+    likedListBtn?.setAttribute("aria-pressed", likedView === "list" ? "true" : "false");
+    likedGridBtn?.setAttribute("aria-pressed", likedView === "grid" ? "true" : "false");
     likedContainer.classList.toggle("grid-view", likedView === "grid");
   };
 
@@ -193,6 +196,7 @@ export function initLibraryPage(
       onToggleFavorite,
       onAddToPlaylist,
       showInlineLike: true,
+      noMatchMessage: "No tracks match these filters.",
       getPlayingTrackId: () => playingTrackId,
       getFilter: () =>
         filterBar ? filterStateToQuery(filterBar.getState()) : undefined,
@@ -227,6 +231,7 @@ export function initLibraryPage(
           onPlay,
           onToggleFavorite,
           playingTrackId,
+          emptyMessage: "No liked tracks matched your search.",
         });
         return;
       }
@@ -261,7 +266,16 @@ export function initLibraryPage(
       ]);
     },
     async refreshLiked() {
-      likedTracks = await api.library.getFavorites();
+      try {
+        likedTracks = await api.library.getFavorites();
+      } catch (error) {
+        renderListState(
+          likedContainer,
+          { kind: "error", error, fallback: "Could not load your favorites." },
+          () => void this.refreshLiked(),
+        );
+        return;
+      }
       renderLiked();
     },
     async refreshLocalTracks() {

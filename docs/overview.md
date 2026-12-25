@@ -11,11 +11,11 @@ Brook is a fully offline desktop music player. It reads audio from your local li
 - Sidecar `.lrc` lyrics, with fallback to embedded ID3/metadata lyrics (lyrics panel in the player bar; click a synced line to seek)
 - Global search plus artist and album detail pages
 - Play queue (view, drag reorder, play next / add to queue from context menu; `Q` shortcut)
-- Fullscreen now playing (transport controls; spectrum visualizer opt-in)
+- Fullscreen now playing (transport controls; spectrum visualizer opt-in, off while the desktop asks for reduced motion)
 - Listening statistics, recent plays, and a simple yearly wrap view
 - Resume where you left off: the last track and position are restored on launch
 - ReplayGain track gain applied at playback from file tags (read-only — files are never modified)
-- Rust audio engine: each track is loaded fully into memory before playback
+- Rust audio engine: each track streams through a bounded decode buffer (about 2 s), so playback starts on the first frames
 - **Read-only library** — files in your music folder are never re-encoded, transcoded, or tag-edited by Brook
 
 ## What Brook is not
@@ -84,7 +84,7 @@ Playback state reaches the UI through Tauri events (position, state, track chang
 
 On Linux, playback is published on MPRIS so media keys, `playerctl`, and a bar widget can observe and control it. The play queue (order, shuffle, repeat, next, and previous) lives in the Rust session, so those controls work with no window. Play, pause, seek, volume, and stop call the engine directly. The session tells the engine which track to preload.
 
-`brook --headless` starts that session without a window and restores the saved track paused. A later normal launch opens the window on the same process. Closing that window hides it and leaves playback running. `brook --quit` stops the process. `brook --update` replaces an AppImage install with the latest GitHub release and leaves the music folder and library database in place. `brook --uninstall` removes an AppImage install (the bundle, launcher, desktop entry, and icon) and leaves the music folder and library database in place. `brook --uninstall --clear-history` also removes listening history and cached cover art. Playlists and likes stay. A launch without `--headless` still quits when its window closes.
+`brook --headless` starts that session without a window and restores the saved track paused. A later normal launch opens the window on the same process. Closing that window hides it and leaves playback running. `brook --quit` stops the process. `brook --search <query>` prints matching tracks and playlists as JSON. `brook --headless --play-track <id>` and `--play-playlist <id>` start an album or playlist on the session without opening a window. `brook --update` replaces an AppImage install with the latest GitHub release and leaves the music folder and library database in place. `brook --uninstall` removes an AppImage install (the bundle, launcher, desktop entry, and icon) and leaves the music folder and library database in place. `brook --uninstall --clear-history` also removes listening history and cached cover art. Playlists and likes stay. A launch without `--headless` still quits when its window closes. The [README](../README.md#command-line) lists every flag.
 
 ## Large libraries
 
@@ -101,10 +101,11 @@ Brook stays responsive when the library is tens of thousands of tracks:
 
 The settings page covers UI preferences (stored in `localStorage` unless noted):
 
-- Theme (Black, White, Ocean, Purple, Forest)
-- Dynamic accent colors (extracted from cover art)
-- Keyboard shortcuts (Space, arrows, M/S/R/L, `/` for search, `Q` for queue, Esc to close modals; read-only reference modal)
-- Music folder location (picker) and library rescan
+- Dynamic Color: use the playing track's cover as the accent. Off follows the desktop accent from the local R2-D2 theme file, or monochrome without it (see [VISUAL-CONTRACT.md](VISUAL-CONTRACT.md))
+- Keyboard shortcuts (read-only reference modal): Space, arrows, M/S/R/L, `/` for search, `Q` for queue, Esc to close the topmost dialog. Space only plays or pauses when focus is not on a field, button, link, or other control
+- Music folder location (picker) and library rescan (stored by the backend)
+
+There is no theme picker; the old Black, White, Ocean, Purple, and Forest themes were removed with the shared theme.
 
 Playback options (EQ) are fixed defaults — not exposed in settings. ReplayGain track gain is applied automatically from file tags at playback (read-only, no UI). Gapless is on by default via next-track preload.
 
@@ -122,9 +123,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for ADRs, database schema, and the IPC co
 ## Roadmap
 
 - [x] Backend scaffold (`backend/` — Tauri 2, scanner, SQLite, metadata, lyrics, IPC commands)
-- [x] Rust playback engine (symphonia decode + rodio output, whole-file-in-memory)
+- [x] Rust playback engine (symphonia decode + rodio output, streamed through a bounded ring)
 - [x] Frontend scaffold (`frontend/` — token-based UI shell)
-- [x] Settings page (theme, visual toggles, library path, rescan)
+- [x] Settings page (Dynamic Color, library path, rescan)
 - [x] Playlists, favorites, filters (UI wiring)
 - [x] Stats and yearly wrap
 - [x] Configurable music folder (picker in settings)
@@ -142,3 +143,4 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for ADRs, database schema, and the IPC co
 - [x] Click a synced lyric line to seek
 - [x] Resume position on quit, restore on launch
 - [x] Read-only ReplayGain (track gain applied at playback from tags)
+- [x] Keyboard and screen reader pass (focusable rows and cards, ARIA sliders and dialogs, reduced motion)

@@ -18,7 +18,7 @@ flowchart TB
     Scanner[Library scanner]
     Meta[Metadata + lyrics resolver]
     DB[(SQLite)]
-    Audio[Audio engine - whole file in RAM]
+    Audio[Audio engine - streamed decode ring]
     Events[Playback events emitter]
   end
 
@@ -332,11 +332,19 @@ CREATE TABLE app_settings (
 | `stop` | — | `()` | Stop playback without emitting `playback:ended` (MPRIS Stop) |
 | `set_mpris_controls` | `shuffle: bool, repeat: string` | `()` | Set shuffle and repeat on the session, which publishes them to MPRIS (Linux only) |
 | `get_playback_state` | — | `PlaybackState` | Current track, position, status |
+| `get_resume_state` | — | `ResumeState \| null` | Saved track, position, and queue from the last session |
+| `save_resume_state` | `track_id?: string, position_secs: f64` | `()` | |
+| `load_track_paused` | `id: string, position_secs: f64` | `()` | Load a track at a position without starting playback (launch restore) |
 | `toggle_favorite` | `track_id: string` | `bool` | New liked state |
 | `get_favorites` | — | `Track[]` | |
 | `create_playlist` | `name: string` | `Playlist` | |
 | `add_to_playlist` | `playlist_id, track_id` | `()` | |
 | `remove_from_playlist` | `playlist_id, track_id` | `()` | |
+| `update_playlist` | `id: string, name?: string` | `Playlist` | Rename a user playlist |
+| `delete_playlist` | `id: string` | `()` | User playlists only |
+| `create_smart_playlist` | `name: string, config: SmartPlaylistConfig` | `Playlist` | Rule-based playlist, evaluated as a live query |
+| `update_smart_playlist` | `id: string, name?: string, config?: SmartPlaylistConfig` | `Playlist` | |
+| `get_smart_playlist_config` | `id: string` | `SmartPlaylistConfig \| null` | Rules, sort, and limit for the editor |
 | `get_playlists` | — | `Playlist[]` | |
 | `get_playlist_tracks` | `playlist_id: string` | `Track[]` | Ordered |
 | `get_stats` | — | `StatsSummary` | All-time aggregates |
@@ -345,6 +353,7 @@ CREATE TABLE app_settings (
 | `get_recent_tracks` | `limit?: number` | `Track[]` | Recent play history (default 50) |
 | `read_lyrics` | `track_id: string` | `LyricsResult` | `{ source, text }` |
 | `get_shared_theme` | — | `SharedTheme` | Valid local theme, or bundled monochrome when the file is missing or invalid |
+| `dev_log_append` | `source: string, message: string` | `()` | Development log sink for frontend timing lines |
 
 ### Events (emit to frontend)
 
@@ -352,6 +361,7 @@ CREATE TABLE app_settings (
 | ----- | ------- | ---- |
 | `library:scan-progress` | `{ current, total, path? }` | During scan |
 | `library:scan-complete` | `{ track_count }` | Scan finished |
+| `library:scan-error` | `{ message, code? }` | Scan failed, or refused to mark tracks missing (missing or unreadable folder, read errors, a large drop). `code` is `large_drop` when a drop needs the explicit override |
 | `playback:state` | `{ status: playing\|paused\|stopped }` | State change |
 | `playback:position` | `{ position_secs, duration_secs }` | ~4 Hz while playing (250 ms tick) |
 | `playback:spectrum` | `{ bins: number[] }` | ~30 Hz while playing and visualizer active |
@@ -442,10 +452,9 @@ interface SharedTheme {
 
 | Setting | Storage | Functional | Notes |
 | ------- | ------- | ---------- | ----- |
-| Theme picker | localStorage | Yes | Black, White, Ocean, Purple, Forest |
-| Dynamic accent colors | localStorage | Yes | Extract average RGB from cover art in TS |
+| Dynamic Color | localStorage (`brook-dynamic-color`) | Yes | Average cover color, derived through the shared accent rules; off follows the local R2-D2 theme or monochrome |
 | Fullscreen player | UI + Rust events | Yes | Cover-first overlay; transport in `.fullscreen-controls`; spectrum opt-in via `#fs-visualizer-btn` and `playback:spectrum` |
-| Keyboard shortcuts | — | Yes | Space, arrows (10s seek / volume), M/S/R/L, `/`, `Q`, Esc; shortcuts modal is reference |
+| Keyboard shortcuts | — | Yes | Space, arrows (10s seek / volume), M/S/R/L, `/`, `Q`, Esc (closes the topmost dialog first); shortcuts modal is reference. Focused sliders take arrows, Page Up/Down, Home, and End |
 | Music folder | Rust query + picker | Yes | Optional override in `app_settings` |
 
 ### Hardcoded playback (not in settings UI)
@@ -497,29 +506,34 @@ interface SharedTheme {
 
 ```bash
 brook/
-├── .cursor/rules/       # Agent and convention rules
 ├── docs/
-│   └── ARCHITECTURE.md  # This file
+│   ├── ARCHITECTURE.md  # This file
+│   ├── overview.md
+│   ├── VISUAL-CONTRACT.md
+│   └── fixtures/        # contrast-v1.json
 ├── frontend/            # UI (vanilla TS + Vite)
 │   ├── main.ts
 │   ├── api/
-│   ├── ui/              # library, search, entity-page, router, playlists, stats
+│   ├── ui/              # library, search, entity-page, router, playlists, stats, dom/modal/states helpers
 │   ├── player/          # bar, queue-panel, lyrics, visualizer, shortcuts
 │   ├── settings/
 │   └── public/          # styles.css, images, assets
 ├── backend/             # Tauri 2 + Rust
 │   ├── migrations/
 │   ├── tauri.conf.json
+│   ├── theme/
 │   └── src/
-│       ├── lib.rs
-│       ├── scanner.rs
-│       ├── metadata.rs
-│       ├── lyrics.rs
+│       ├── lib.rs           # app setup, CLI flags, install/update/uninstall
+│       ├── cli.rs           # --search
+│       ├── library_scan.rs  # scan + tag reads
+│       ├── cover_art.rs
+│       ├── theme.rs
 │       ├── db/
-│       ├── audio/
+│       ├── audio/           # stream decode, player, spectrum, MPRIS
 │       ├── queue.rs
 │       ├── session.rs
-│       └── commands/
+│       ├── playback_session.rs
+│       └── commands/        # IPC handlers, including lyrics resolution
 ├── README.md
 └── package.json
 ```
@@ -539,7 +553,7 @@ Tauri is configured to use `frontend/` as the web root and `backend/` as the Rus
 | `/artist/:name` | Artist track list |
 | `/album/:name` | Album track list |
 | `/userplaylist/:id` | Playlist detail |
-| `/settings` | Theme, visuals, music folder |
+| `/settings` | Dynamic Color, shortcuts reference, music folder |
 
 In-memory **play queue** (next/prev/shuffle/repeat, drag reorder) lives in the Rust session (`backend/src/queue.rs`). Resume state stores the queued track ids with the current track, so a later launch continues that album or playlist. The queue panel is a view of `get_queue` / `queue:changed`.
 

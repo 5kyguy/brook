@@ -1,16 +1,15 @@
 import * as api from "../api";
 import type { Playlist, PlaylistKind, Track } from "../types";
 import { applyPlaylistCardCover, applyPlaylistDetailArtwork } from "./cover-art";
-import { showToast } from "./dom";
+import { errorMessage, escapeHtml, makeActivatable, runWithErrorToast, showToast } from "./dom";
+import { closeModal, openModal } from "./modal";
+import { renderListState } from "./states";
 import { SVG_LIST_MUSIC } from "./icons";
 import { renderTrackList } from "./track-list";
 import { wireInPageSearch } from "./search";
 import { openSmartPlaylistEditorFor, openSmartPlaylistModal, wireSmartPlaylistModal } from "./smart-playlist";
 import type { Router } from "./router";
 
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
 
 function chartDescription(kind: PlaylistKind): string {
   switch (kind) {
@@ -112,13 +111,18 @@ export function initPlaylists(
         showRemoveAction: currentPlaylistKind === "user",
         onRemoveFromPlaylist: currentPlaylistId
           ? (track) => {
-              void (async () => {
-                await api.playlists.removeFromPlaylist(currentPlaylistId!, track.id);
-                await openPlaylist(currentPlaylistId!);
-              })();
+              const id = currentPlaylistId!;
+              void runWithErrorToast(async () => {
+                await api.playlists.removeFromPlaylist(id, track.id);
+                await openPlaylist(id);
+              }, "Could not remove the track from this playlist.");
             }
           : undefined,
-        emptyMessage: "This playlist is empty.",
+        // Nothing left after filtering a non-empty playlist means the search matched nothing.
+        emptyMessage:
+          currentPlaylistTracks.length > 0
+            ? "No tracks match your search."
+            : "This playlist is empty.",
       });
     },
   );
@@ -158,11 +162,12 @@ export function initPlaylists(
     renameBtn.addEventListener("click", () => {
       const nextName = window.prompt("Rename playlist", playlist?.name ?? "");
       if (!nextName?.trim() || !currentPlaylistId) return;
-      void (async () => {
-        await api.playlists.updatePlaylist(currentPlaylistId!, nextName.trim());
+      const id = currentPlaylistId;
+      void runWithErrorToast(async () => {
+        await api.playlists.updatePlaylist(id, nextName.trim());
         await refresh();
-        await openPlaylist(currentPlaylistId!);
-      })();
+        await openPlaylist(id);
+      }, "Could not rename the playlist.");
     });
 
     const deleteBtn = document.createElement("button");
@@ -173,12 +178,13 @@ export function initPlaylists(
     deleteBtn.addEventListener("click", () => {
       if (!currentPlaylistId) return;
       if (!window.confirm(`Delete playlist "${playlist?.name ?? "this playlist"}"?`)) return;
-      void (async () => {
-        await api.playlists.deletePlaylist(currentPlaylistId!);
+      const id = currentPlaylistId;
+      void runWithErrorToast(async () => {
+        await api.playlists.deletePlaylist(id);
         currentPlaylistId = null;
         await refresh();
         router.navigate("library");
-      })();
+      }, "Could not delete the playlist.");
     });
 
     detailActions.appendChild(renameBtn);
@@ -221,6 +227,7 @@ export function initPlaylists(
         card.addEventListener("click", () => {
           router.openPlaylist(playlist.id);
         });
+        makeActivatable(card, () => router.openPlaylist(playlist.id), { role: "link" });
         chartGrid.appendChild(card);
         void decoratePlaylistCard(card, playlist.id);
       }
@@ -235,6 +242,7 @@ export function initPlaylists(
       card.addEventListener("click", () => {
         router.openPlaylist(playlist.id);
       });
+      makeActivatable(card, () => router.openPlaylist(playlist.id), { role: "link" });
       playlistGrid.insertBefore(card, createCard);
       void decoratePlaylistCard(card, playlist.id);
     }
@@ -246,7 +254,20 @@ export function initPlaylists(
     currentPlaylistKind = playlist?.kind ?? "user";
     const isChart = currentPlaylistKind !== "user" && currentPlaylistKind !== "smart";
     const isSmart = currentPlaylistKind === "smart";
-    const tracks = await api.playlists.getPlaylistTracks(id);
+    let tracks: Track[];
+    try {
+      tracks = await api.playlists.getPlaylistTracks(id);
+    } catch (error) {
+      titleEl.textContent = playlist?.name ?? "Playlist";
+      metaEl.textContent = "";
+      currentPlaylistTracks = [];
+      renderListState(
+        tracksList,
+        { kind: "error", error, fallback: "Could not load this playlist." },
+        () => void openPlaylist(id),
+      );
+      return;
+    }
     currentPlaylistTracks = tracks;
     titleEl.textContent = playlist?.name ?? "Playlist";
     metaEl.textContent = isChart
@@ -280,10 +301,10 @@ export function initPlaylists(
       showRemoveAction: isUser,
       onRemoveFromPlaylist: isUser
         ? (track) => {
-            void (async () => {
+            void runWithErrorToast(async () => {
               await api.playlists.removeFromPlaylist(id, track.id);
               await openPlaylist(id);
-            })();
+            }, "Could not remove the track from this playlist.");
           }
         : undefined,
       emptyMessage: isSmart
@@ -319,8 +340,7 @@ export function openCreatePlaylistModal(options: OpenCreatePlaylistModalOptions 
   if (options.openAfterCreate) modal.dataset.openAfterCreate = "true";
 
   nameInput.value = "";
-  modal.classList.add("active");
-  nameInput.focus();
+  openModal(modal, { initialFocus: nameInput });
 }
 
 export function wirePlaylistModalSave(
@@ -336,7 +356,7 @@ export function wirePlaylistModalSave(
   let saving = false;
 
   const close = () => {
-    modal.classList.remove("active");
+    closeModal(modal);
     delete modal.dataset.pendingTrackId;
     delete modal.dataset.openAfterCreate;
   };
@@ -361,6 +381,9 @@ export function wirePlaylistModalSave(
           pendingTrackId,
           openAfterCreate,
         });
+      } catch (error) {
+        console.error(error);
+        showToast(errorMessage(error, "Could not create the playlist."), 5000, "error");
       } finally {
         saving = false;
         saveBtn.removeAttribute("disabled");

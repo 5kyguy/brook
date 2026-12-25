@@ -1,5 +1,6 @@
 import * as api from "../api";
 import type { Track } from "../types";
+import { renderListState } from "./states";
 import { renderTrackList, type TrackListActions } from "./track-list";
 
 export interface SearchPage {
@@ -34,8 +35,23 @@ export function initSearchPage(actions: TrackListActions): SearchPage {
         render([], "");
         return;
       }
-      const tracks = await api.library.getTracks({ query: lastQuery, sortBy: "title" });
-      render(tracks, lastQuery);
+      const term = lastQuery;
+      let tracks: Track[];
+      try {
+        tracks = await api.library.getTracks({ query: term, sortBy: "title" });
+      } catch (error) {
+        if (!container || term !== lastQuery) return;
+        if (titleEl) titleEl.textContent = `Results for “${term}”`;
+        renderListState(
+          container,
+          { kind: "error", error, fallback: "Search failed." },
+          () => void this.search(term),
+        );
+        return;
+      }
+      // A newer search started while this one ran; let it win.
+      if (term !== lastQuery) return;
+      render(tracks, term);
     },
   };
 }

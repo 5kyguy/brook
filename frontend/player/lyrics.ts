@@ -1,5 +1,7 @@
 import * as api from "../api";
 import type { Track } from "../types";
+import { escapeHtml } from "../ui/dom";
+import { SVG_REMOVE } from "../ui/icons";
 import { activeLineIndex, parseLrc, parsePlainLyrics, type LyricLine } from "./lrc";
 
 export interface LyricsPanelOptions {
@@ -28,6 +30,7 @@ export function initLyricsPanel(options: LyricsPanelOptions = {}): LyricsPanel {
   const fsContent = document.getElementById("fullscreen-lyrics-content");
   const fsLyricsBtn = document.getElementById("fs-lyrics-btn");
   const overlay = document.getElementById("fullscreen-cover-overlay");
+  const panelControls = document.getElementById("side-panel-controls");
 
   let lines: LyricLine[] = [];
   let synced = false;
@@ -116,6 +119,7 @@ export function initLyricsPanel(options: LyricsPanelOptions = {}): LyricsPanel {
     fullscreenLyricsOpen = open;
     overlay?.classList.toggle("lyrics-open", open);
     fsLyricsBtn?.classList.toggle("active", open);
+    fsLyricsBtn?.setAttribute("aria-pressed", open ? "true" : "false");
     options.onFullscreenLyricsChange?.(open);
     if (open) {
       renderLines(positionSecs * 1000);
@@ -124,12 +128,31 @@ export function initLyricsPanel(options: LyricsPanelOptions = {}): LyricsPanel {
     }
   };
 
+  /** The side panel's own close button, so lyrics can be dismissed without
+   *  finding the player-bar toggle again. */
+  const ensureCloseButton = () => {
+    if (!panelControls || panelControls.querySelector(".lyrics-close-btn")) return;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn-icon lyrics-close-btn";
+    closeBtn.title = "Close lyrics";
+    closeBtn.setAttribute("aria-label", "Close lyrics");
+    closeBtn.innerHTML = SVG_REMOVE(20);
+    closeBtn.addEventListener("click", () => {
+      closeSidePanel();
+      toggleBtn?.focus();
+    });
+    panelControls.appendChild(closeBtn);
+  };
+
   const openSidePanel = () => {
     if (!panel || !hasLyrics) return;
     panel.classList.add("active");
     panel.dataset.view = "lyrics";
     if (titleEl) titleEl.textContent = "Lyrics";
+    ensureCloseButton();
     toggleBtn?.classList.add("active");
+    toggleBtn?.setAttribute("aria-pressed", "true");
     renderLines(positionSecs * 1000);
   };
 
@@ -137,6 +160,7 @@ export function initLyricsPanel(options: LyricsPanelOptions = {}): LyricsPanel {
     panel?.classList.remove("active");
     delete panel?.dataset.view;
     toggleBtn?.classList.remove("active");
+    toggleBtn?.setAttribute("aria-pressed", "false");
   };
 
   toggleBtn?.addEventListener("click", () => {
@@ -273,12 +297,4 @@ export function initLyricsPanel(options: LyricsPanelOptions = {}): LyricsPanel {
       return fullscreenLyricsOpen;
     },
   };
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

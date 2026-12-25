@@ -32,7 +32,7 @@ Dynamic Color stays in settings. New installs default it to off. The saved `broo
 
 No track, missing artwork, or a failed extract uses the same chain. Keep watching the local theme file while a track override is showing. Ignore a late extract if the track, the toggle, or the revision changed before it finished.
 
-The manual theme picker (`black`, `white`, `ocean`, `purple`, `forest`, and the unused Catppuccin set) goes away with the shared theme. Delete its saved `brook-theme` and `brook-custom-theme` values so they cannot bring an old palette back. Today those palettes, plus `custom_theme_css`, are the competing accent sources.
+The manual theme picker (`black`, `white`, `ocean`, `purple`, `forest`, and the unused Catppuccin set) is gone. `index.html` deletes the saved `brook-theme`, `brook-custom-theme`, and `custom_theme_css` values on every launch so they cannot bring an old palette back.
 
 ## Local file
 
@@ -42,11 +42,13 @@ Read the versioned theme document from `$XDG_STATE_HOME/r2-d2/` when that variab
 
 Reject a payload that fails schema or six-digit hex checks. On rejection, set every accent role, including RGB, to monochrome. Do not paint a stale colored accent.
 
-## Fallback behavior already required
+## Accent roles
 
-`frontend/settings/visual-effects.ts` writes an average `rgb()` into `--primary`, `--highlight`, and `--brand` only. The shared pass must also set text, border, control, on-control, and the RGB variables the visualizer and fullscreen player read (`--highlight-rgb`, `--fs-accent-rgb`). Clearing the override removes the whole set.
+`frontend/settings/visual-effects.ts` averages the cover, `deriveDarkAccent` in `frontend/settings/accent.ts` derives it, and `frontend/settings/shared-theme.ts` writes every accent role together: `--accent-source`, `--accent-text`, `--accent-border`, `--accent-control`, `--accent-on-control`, `--primary`, `--primary-foreground`, `--highlight`, `--brand`, `--ring`, `--active-highlight`, and the RGB variables the visualizer and fullscreen player read (`--highlight-rgb`, `--fs-accent-rgb`). Clearing the override removes the whole set.
 
-Semantic colors stay `#C73838` and `#E07924` with the contrast text variants in the fixture. They replace the current Tailwind red, green, amber, and blue status hues for warning and error. Success and info, if still shown, use accent or neutral roles rather than a second brand blue.
+Semantic colors stay `#C73838` and `#E07924` with the contrast text variants in the fixture. In `styles.css`, `--color-danger` (`#C73838`) is for fills and borders, and `--color-danger-text` (`#D25E5E`, the fixture's dark text variant) is for error text, because `#C73838` text is only 3.8:1 on `#0A0A0A`. Success and info, if shown, use accent or neutral roles rather than a second brand blue.
+
+Form control edges use the boundary (`#737373`, 4.2:1 on the page); the hairline (`#404040`) is for dividers and card edges only, since it is under 3:1.
 
 ## Checks
 

@@ -22,17 +22,17 @@
         <link rel="stylesheet" href="./styles.css" />
     </head>
     <body>
-        <div id="context-menu">
-            <ul>
-                <li data-action="play-next">Play next</li>
-                <li data-action="add-to-queue">Add to queue</li>
-                <li data-action="add-to-playlist">Add to playlist</li>
-                <li data-action="go-to-artist">Go to artist</li>
-                <li data-action="go-to-album">Go to album</li>
+        <div id="context-menu" role="menu" aria-label="Track actions">
+            <ul role="none">
+                <li role="menuitem" tabindex="-1" data-action="play-next">Play next</li>
+                <li role="menuitem" tabindex="-1" data-action="add-to-queue">Add to queue</li>
+                <li role="menuitem" tabindex="-1" data-action="add-to-playlist">Add to playlist</li>
+                <li role="menuitem" tabindex="-1" data-action="go-to-artist">Go to artist</li>
+                <li role="menuitem" tabindex="-1" data-action="go-to-album">Go to album</li>
             </ul>
         </div>
 
-        <div id="side-panel" class="side-panel">
+        <div id="side-panel" class="side-panel" role="complementary" aria-labelledby="side-panel-title">
             <div class="panel-header">
                 <h3 id="side-panel-title">Panel</h3>
                 <div class="panel-controls" id="side-panel-controls">
@@ -45,44 +45,51 @@
         </div>
         <div id="playlist-modal" class="modal">
             <div class="modal-overlay"></div>
-            <div class="modal-content">
+            <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="playlist-modal-title">
                 <h3 id="playlist-modal-title">Create Playlist</h3>
                 <input
                     type="text"
                     id="playlist-name-input"
                     class="template-input"
                     placeholder="Playlist name"
+                    aria-label="Playlist name"
                     autocomplete="off"
                     style="margin: 1rem 0; width: 100%"
                 />
                 <div class="modal-actions">
-                    <button id="playlist-modal-cancel" class="btn-secondary">Cancel</button>
-                    <button id="playlist-modal-save" class="btn-primary">Create</button>
+                    <button type="button" id="playlist-modal-cancel" class="btn-secondary">Cancel</button>
+                    <button type="button" id="playlist-modal-save" class="btn-primary">Create</button>
                 </div>
             </div>
         </div>
         <div id="playlist-select-modal" class="modal">
             <div class="modal-overlay"></div>
-            <div class="modal-content">
-                <h3>Add to Playlist</h3>
+            <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="playlist-select-title">
+                <h3 id="playlist-select-title">Add to Playlist</h3>
                 <div id="playlist-select-list" class="modal-list">
                     <!-- Options will be injected here -->
                 </div>
                 <div class="modal-actions">
-                    <button id="playlist-select-cancel" class="btn-secondary">Cancel</button>
+                    <button type="button" id="playlist-select-cancel" class="btn-secondary">Cancel</button>
                 </div>
             </div>
         </div>
 
         <div id="smart-playlist-modal" class="modal">
             <div class="modal-overlay"></div>
-            <div class="modal-content smart-playlist-editor">
+            <div
+                class="modal-content smart-playlist-editor"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="smart-playlist-modal-title"
+            >
                 <h3 id="smart-playlist-modal-title">Create Smart Playlist</h3>
                 <input
                     type="text"
                     id="smart-playlist-name-input"
                     class="template-input"
                     placeholder="Smart playlist name"
+                    aria-label="Smart playlist name"
                     autocomplete="off"
                     style="margin: 0.5rem 0; width: 100%"
                 />
@@ -124,18 +131,25 @@
                     </label>
                 </div>
                 <div class="modal-actions">
-                    <button id="smart-playlist-cancel" class="btn-secondary">Cancel</button>
-                    <button id="smart-playlist-save" class="btn-primary">Save</button>
+                    <button type="button" id="smart-playlist-cancel" class="btn-secondary">Cancel</button>
+                    <button type="button" id="smart-playlist-save" class="btn-primary">Save</button>
                 </div>
             </div>
         </div>
 
         <div id="shortcuts-modal" class="modal">
             <div class="modal-overlay"></div>
-            <div class="modal-content medium">
+            <div class="modal-content medium" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
                 <div class="shortcuts-header">
-                    <h3>Keyboard Shortcuts</h3>
-                    <button class="close-shortcuts">&times;</button>
+                    <h3 id="shortcuts-modal-title">Keyboard Shortcuts</h3>
+                    <button
+                        type="button"
+                        class="close-shortcuts"
+                        title="Close"
+                        aria-label="Close keyboard shortcuts"
+                    >
+                        &times;
+                    </button>
                 </div>
                 <div class="shortcuts-content">
                     <div class="shortcut-item"><kbd>Space</kbd><span>Play / Pause</span></div>
@@ -169,7 +183,9 @@
                             id="sidebar-toggle"
                             class="btn-icon desktop-only"
                             style="margin-left: auto"
-                            title="Collapse Sidebar"
+                            title="Collapse sidebar"
+                            aria-label="Collapse sidebar"
+                            aria-expanded="true"
                         >
                             <use svg="!lucide/chevron-left.svg" size="20" />
                         </button>
@@ -237,6 +253,7 @@
                             type="button"
                             class="search-clear-btn btn-icon"
                             title="Clear search"
+                            aria-label="Clear search"
                             style="display: none"
                         >
                             &times;
@@ -274,6 +291,16 @@
                             <use svg="!lucide/folder-open.svg" size="18" />
                             <span>Local files</span>
                         </button>
+                    </div>
+                    <div class="library-scan-status-row">
+                        <p
+                            id="library-scan-status"
+                            class="library-scan-status"
+                            role="status"
+                            aria-live="polite"
+                        ></p>
+                        <button type="button" id="library-scan-retry" class="btn-secondary library-scan-retry" hidden>Retry scan</button>
+                        <button type="button" id="library-scan-mark-missing" class="btn-secondary library-scan-retry" hidden>Mark missing anyway</button>
                     </div>
 
                     <div id="library-main-sections">
@@ -337,6 +364,7 @@
                                         type="button"
                                         class="search-clear-btn btn-icon"
                                         title="Clear search"
+                                        aria-label="Clear search"
                                         style="display: none"
                                     >
                                         &times;
@@ -348,6 +376,8 @@
                                         id="library-liked-tracks-view-list"
                                         class="btn-icon library-liked-view-btn"
                                         title="List view"
+                                        aria-label="List view"
+                                        aria-pressed="false"
                                     >
                                         <use svg="!lucide/layout-list.svg" size="18" />
                                     </button>
@@ -356,6 +386,8 @@
                                         id="library-liked-tracks-view-grid"
                                         class="btn-icon library-liked-view-btn"
                                         title="Card view"
+                                        aria-label="Card view"
+                                        aria-pressed="false"
                                     >
                                         <use svg="!lucide/layout-grid.svg" size="18" />
                                     </button>
@@ -379,9 +411,6 @@
                             </button>
                         </header>
                         <div class="library-local-panel-body track-list" id="library-local-container">
-                            <p id="library-scan-status" class="library-scan-status"></p>
-                            <button type="button" id="library-scan-retry" class="btn-secondary library-scan-retry" hidden>Retry scan</button>
-                            <button type="button" id="library-scan-mark-missing" class="btn-secondary library-scan-retry" hidden>Mark missing anyway</button>
                             <div id="library-filters" class="library-filters-bar" hidden></div>
                             <div id="local-files-list"></div>
                         </div>
@@ -437,9 +466,9 @@
                         <div class="detail-header-info">
                             <h1 class="title" id="playlist-detail-title"></h1>
                             <div class="meta" id="playlist-detail-meta"></div>
-                            <div class="meta" id="playlist-detail-description" class="detail-description"></div>
+                            <div class="meta detail-description" id="playlist-detail-description"></div>
                             <div class="detail-header-actions">
-                                <button id="play-playlist-btn" class="btn-primary" title="Play">
+                                <button type="button" id="play-playlist-btn" class="btn-primary" title="Play">
                                     <use svg="./images/play.svg" size="20" />
                                     <span>Play</span>
                                 </button>
@@ -462,6 +491,7 @@
                             type="button"
                             class="search-clear-btn btn-icon"
                             title="Clear search"
+                            aria-label="Clear search"
                             style="display: none"
                         >
                             &times;
@@ -525,7 +555,7 @@
                                         <span class="label">Keyboard Shortcuts</span>
                                         <span class="description">View keyboard shortcuts</span>
                                     </div>
-                                    <button id="customize-shortcuts-btn" class="btn-secondary">View shortcuts</button>
+                                    <button type="button" id="customize-shortcuts-btn" class="btn-secondary">View shortcuts</button>
                                 </div>
                             </div>
 
@@ -535,7 +565,16 @@
 
             <footer class="now-playing-bar">
                 <div class="track-info">
-                    <img src="./assets/appicon.png" alt="Current Track Cover" class="cover" fetchpriority="high" />
+                    <button
+                            type="button"
+                            id="open-fullscreen-btn"
+                            class="now-playing-cover-btn"
+                            title="Open fullscreen player"
+                            aria-label="Open fullscreen player"
+                            disabled
+                        >
+                            <img src="./assets/appicon.png" alt="" class="cover" fetchpriority="high" />
+                        </button>
                     <div class="details">
                         <div class="title">Nothing playing</div>
                         <div class="album"></div>
@@ -544,17 +583,17 @@
                 </div>
                 <div class="player-controls">
                     <div class="buttons">
-                        <button id="shuffle-btn" title="Shuffle">
+                        <button type="button" id="shuffle-btn" title="Shuffle" aria-label="Shuffle" aria-pressed="false">
                             <use svg="!lucide/shuffle.svg" size="24" />
                         </button>
-                        <button id="prev-btn" title="Previous">
+                        <button type="button" id="prev-btn" title="Previous" aria-label="Previous">
                             <use svg="!lucide/arrow-left-to-line.svg" size="24" />
                         </button>
-                        <button class="play-pause-btn" title="Play"></button>
-                        <button id="next-btn" title="Next">
+                        <button type="button" class="play-pause-btn" title="Play" aria-label="Play"></button>
+                        <button type="button" id="next-btn" title="Next" aria-label="Next">
                             <use svg="!lucide/arrow-right-to-line.svg" size="24" />
                         </button>
-                        <button id="repeat-btn" title="Repeat">
+                        <button type="button" id="repeat-btn" title="Repeat: off" aria-label="Repeat: off" aria-pressed="false">
                             <use svg="!lucide/repeat.svg" size="24" />
                         </button>
                     </div>
@@ -569,12 +608,14 @@
                 <div class="volume-controls">
                     <div class="player-actions-row">
                         <button
+                            type="button"
                             id="now-playing-like-btn"
                             class="like-btn"
                             data-action="toggle-like"
                             title="Save to Favorites"
                         ></button>
                         <button
+                            type="button"
                             id="now-playing-add-playlist-btn"
                             title="Add to playlist"
                             class="desktop-only"
@@ -582,10 +623,18 @@
                         >
                             <use svg="!lucide/list-plus.svg" size="20" />
                         </button>
-                        <button id="toggle-lyrics-btn" title="Lyrics" style="display: none" aria-label="Lyrics">
+                        <button
+                                type="button"
+                                id="toggle-lyrics-btn"
+                                title="Lyrics"
+                                style="display: none"
+                                aria-label="Lyrics"
+                                aria-pressed="false"
+                            >
                             <use svg="!lucide/mic-vocal.svg" size="20" />
                         </button>
                         <button
+                            type="button"
                             id="mobile-add-playlist-btn"
                             class="mobile-only"
                             title="Add to playlist"
@@ -593,12 +642,12 @@
                         >
                             <use svg="!lucide/list-plus.svg" size="20" />
                         </button>
-                        <button id="queue-btn" title="Queue">
+                        <button type="button" id="queue-btn" title="Queue" aria-label="Queue">
                             <use svg="!lucide/list.svg" size="24" />
                         </button>
                     </div>
                     <div class="volume-slider-row desktop-only">
-                        <button id="volume-btn" title="Mute"></button>
+                        <button type="button" id="volume-btn" title="Mute" aria-label="Mute"></button>
                         <div id="volume-bar" class="volume-bar">
                             <div id="volume-fill" class="volume-fill"></div>
                         </div>
@@ -607,18 +656,25 @@
             </footer>
         </div>
 
-        <div id="queue-modal-overlay" role="dialog" aria-label="Queue">
-            <div id="queue-modal">
+        <div id="queue-modal-overlay">
+            <div id="queue-modal" role="dialog" aria-modal="true" aria-labelledby="queue-modal-title">
                 <div id="queue-modal-header">
-                    <h3>Queue</h3>
+                    <h3 id="queue-modal-title">Queue</h3>
                     <button type="button" id="clear-queue-btn">Clear</button>
-                    <button type="button" id="close-queue-btn" aria-label="Close">&times;</button>
+                    <button type="button" id="close-queue-btn" title="Close" aria-label="Close queue">&times;</button>
                 </div>
                 <div id="queue-list"></div>
             </div>
         </div>
 
-        <div id="fullscreen-cover-overlay" style="display: none" data-viz="0">
+        <div
+            id="fullscreen-cover-overlay"
+            style="display: none"
+            data-viz="0"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Now playing"
+        >
             <div id="visualizer-container">
                 <canvas id="visualizer-canvas" aria-hidden="true"></canvas>
             </div>
@@ -642,17 +698,23 @@
                                     <span id="fs-total-time">0:00</span>
                                 </div>
                                 <div class="fullscreen-buttons">
-                                    <button type="button" id="fs-shuffle-btn" title="Shuffle">
+                                    <button type="button" id="fs-shuffle-btn" title="Shuffle" aria-label="Shuffle" aria-pressed="false">
                                         <use svg="!lucide/shuffle.svg" size="24" />
                                     </button>
-                                    <button type="button" id="fs-prev-btn" title="Previous">
+                                    <button type="button" id="fs-prev-btn" title="Previous" aria-label="Previous">
                                         <use svg="!lucide/arrow-left-to-line.svg" size="24" />
                                     </button>
-                                    <button type="button" id="fs-play-pause-btn" title="Play"></button>
-                                    <button type="button" id="fs-next-btn" title="Next">
+                                    <button type="button" id="fs-play-pause-btn" title="Play" aria-label="Play"></button>
+                                    <button type="button" id="fs-next-btn" title="Next" aria-label="Next">
                                         <use svg="!lucide/arrow-right-to-line.svg" size="24" />
                                     </button>
-                                    <button type="button" id="fs-repeat-btn" title="Repeat">
+                                    <button
+                                    type="button"
+                                    id="fs-repeat-btn"
+                                    title="Repeat: off"
+                                    aria-label="Repeat: off"
+                                    aria-pressed="false"
+                                >
                                         <use svg="!lucide/repeat.svg" size="24" />
                                     </button>
                                 </div>
@@ -677,6 +739,7 @@
                                         id="fs-lyrics-btn"
                                         title="Lyrics"
                                         aria-label="Lyrics"
+                                        aria-pressed="false"
                                         style="display: none"
                                     >
                                         <use svg="!lucide/mic-vocal.svg" size="20" />
@@ -702,7 +765,12 @@
                 </div>
             </button>
             <div class="fullscreen-top-actions">
-                <button type="button" id="close-fullscreen-cover-btn" title="Close" aria-label="Close">
+                <button
+                type="button"
+                id="close-fullscreen-cover-btn"
+                title="Close"
+                aria-label="Close fullscreen player"
+            >
                     <use svg="!lucide/x.svg" size="20" />
                 </button>
                 <button
@@ -711,6 +779,7 @@
                     class="fs-visualizer-btn"
                     title="Visualizer"
                     aria-label="Visualizer"
+                    aria-pressed="false"
                 >
                     <use svg="!lucide/audio-lines.svg" size="20" />
                 </button>

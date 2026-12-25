@@ -9,11 +9,10 @@ import type {
   YearlyWrap,
 } from "../types";
 import { formatListenDuration } from "../api/stats";
+import { escapeHtml } from "./dom";
+import { renderListState } from "./states";
 import { renderTrackList } from "./track-list";
 
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
 
 function placeholder(message: string): string {
   return `<p style="padding: 1rem 0; opacity: 0.75;">${escapeHtml(message)}</p>`;
@@ -148,7 +147,7 @@ export function initStatsPage(
       showInlineLike: true,
       emptyMessage,
     });
-    const items = listEl.querySelectorAll(".track-list-item");
+    const items = listEl.querySelectorAll(".track-item");
     ranked.forEach((row, index) => {
       const item = items[index];
       if (!item) return;
@@ -174,14 +173,15 @@ export function initStatsPage(
       tab.className = "search-tab";
       tab.dataset.year = String(year);
       tab.textContent = String(year);
-      if (year === selectedYear) {
-        tab.classList.add("active");
-      }
+      tab.classList.toggle("active", year === selectedYear);
+      tab.setAttribute("aria-pressed", year === selectedYear ? "true" : "false");
       tab.addEventListener("click", () => {
         if (selectedYear === year) return;
         selectedYear = year;
         tabsEl.querySelectorAll<HTMLButtonElement>(".search-tab").forEach((t) => {
-          t.classList.toggle("active", Number(t.dataset.year) === year);
+          const selected = Number(t.dataset.year) === year;
+          t.classList.toggle("active", selected);
+          t.setAttribute("aria-pressed", selected ? "true" : "false");
         });
         void renderYearCards(year);
       });
@@ -197,8 +197,10 @@ export function initStatsPage(
       const wrap = await api.stats.getYearlyWrap(year);
       mount.innerHTML = renderHighlightGrid(highlightCardsFromWrap(wrap));
     } catch (error) {
-      mount.innerHTML = placeholder(
-        error instanceof Error ? error.message : `Failed to load ${year} stats`,
+      renderListState(
+        mount,
+        { kind: "error", error, fallback: `Could not load ${year} stats.` },
+        () => void renderYearCards(year),
       );
     }
   }
@@ -259,8 +261,10 @@ export function initStatsPage(
         renderYearCards(selectedYear),
       ]);
     } catch (error) {
-      root.innerHTML = placeholder(
-        error instanceof Error ? error.message : "Failed to load stats",
+      renderListState(
+        root,
+        { kind: "error", error, fallback: "Could not load your stats." },
+        () => void refresh(),
       );
     }
   }

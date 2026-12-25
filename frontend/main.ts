@@ -4,7 +4,7 @@ import { initPlayerBar } from "./player/bar";
 import { getLastTrackId, saveLastTrackId } from "./player/last-track";
 import { initLyricsPanel } from "./player/lyrics";
 import { initQueuePanel } from "./player/queue-panel";
-import { closeOpenModals, initKeyboardShortcuts } from "./player/shortcuts";
+import { closeTopmostModal, initKeyboardShortcuts } from "./player/shortcuts";
 import { initVisualizer } from "./player/visualizer";
 import { initRecentPage } from "./ui/recent";
 import { initSettingsPage } from "./settings/settings";
@@ -27,6 +27,7 @@ import { bindSidebarNavigation, Router } from "./ui/router";
 import { initGlobalSearch, initSearchPage } from "./ui/search";
 import { initAboutPage } from "./ui/about";
 import { initAppShell } from "./ui/shell";
+import { runWithErrorToast } from "./ui/dom";
 import type { QueueSnapshot, Track } from "./types";
 
 async function boot(): Promise<void> {
@@ -346,7 +347,7 @@ async function boot(): Promise<void> {
       });
     },
     onCloseModals: () => {
-      closeOpenModals();
+      closeTopmostModal();
     },
     onToggleShuffle: () => {
       void api.playback.queueToggleShuffle().then(applySnapshot);
@@ -373,7 +374,10 @@ async function boot(): Promise<void> {
     void (async () => {
       await playlists.refresh();
       if (pendingTrackId) {
-        await api.playlists.addToPlaylist(playlist.id, pendingTrackId);
+        await runWithErrorToast(
+          () => api.playlists.addToPlaylist(playlist.id, pendingTrackId),
+          "Playlist created, but the track could not be added.",
+        );
       }
       if (openAfterCreate) {
         router.openPlaylist(playlist.id);
