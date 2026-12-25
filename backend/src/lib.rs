@@ -361,6 +361,7 @@ pub mod metadata {
 
 pub mod lyrics {
     use std::fs;
+    use std::io::Read;
     use std::path::Path;
 
     use serde::Serialize;
@@ -385,9 +386,7 @@ pub mod lyrics {
     pub fn resolve_for_track(track: &TrackRow) -> Result<LyricsResult, String> {
         if let Some(lrc_path) = &track.lrc_path {
             let path = Path::new(lrc_path);
-            if path.is_file() {
-                let text = fs::read_to_string(path)
-                    .map_err(|e| format!("Failed to read lyrics file {}: {e}", path.display()))?;
+            if let Some(text) = read_lrc_capped(path)? {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return Ok(LyricsResult {
@@ -412,6 +411,90 @@ pub mod lyrics {
             source: LyricsSource::None,
             text: None,
         })
+    }
+
+    /// Largest `.lrc` file read into memory. Real lyric files are a few KB;
+    /// the cap stops a huge file from exhausting memory on track change.
+    pub const MAX_LRC_BYTES: u64 = 1024 * 1024;
+
+    /// Read a sidecar `.lrc`, or `None` when it is missing, not a regular
+    /// file (FIFOs and devices would block or never end), or over
+    /// [`MAX_LRC_BYTES`] so the caller falls back to embedded lyrics.
+    fn read_lrc_capped(path: &Path) -> Result<Option<String>, String> {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let too_large = || {
+            eprintln!(
+                "[brook] skipping lyrics file over {MAX_LRC_BYTES} bytes: {}",
+                path.display()
+            );
+            Ok(None)
+        };
+        if meta.len() > MAX_LRC_BYTES {
+            return too_large();
+        }
+        let read_error =
+            |e: std::io::Error| format!("Failed to read lyrics file {}: {e}", path.display());
+        let file = fs::File::open(path).map_err(read_error)?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        // `take` also bounds a file that grew after the metadata check.
+        file.take(MAX_LRC_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        if bytes.len() as u64 > MAX_LRC_BYTES {
+            return too_large();
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| format!("Failed to read lyrics file {}: {e}", path.display()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir() -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "brook-lrc-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn reads_lrc_within_the_cap() {
+            let dir = temp_dir();
+            let path = dir.join("song.lrc");
+            fs::write(&path, "[00:01.00]hello\n").unwrap();
+            assert_eq!(
+                read_lrc_capped(&path).unwrap().as_deref(),
+                Some("[00:01.00]hello\n")
+            );
+            let at_cap = dir.join("cap.lrc");
+            fs::write(&at_cap, vec![b'a'; MAX_LRC_BYTES as usize]).unwrap();
+            assert_eq!(
+                read_lrc_capped(&at_cap).unwrap().map(|s| s.len() as u64),
+                Some(MAX_LRC_BYTES)
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_oversized_missing_and_non_file_lrc() {
+            let dir = temp_dir();
+            let big = dir.join("big.lrc");
+            fs::write(&big, vec![b'a'; MAX_LRC_BYTES as usize + 1]).unwrap();
+            assert_eq!(read_lrc_capped(&big).unwrap(), None);
+            assert_eq!(read_lrc_capped(&dir.join("missing.lrc")).unwrap(), None);
+            assert_eq!(read_lrc_capped(&dir).unwrap(), None);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -1246,6 +1329,11 @@ fn remove_install_file(path: &std::path::Path) -> bool {
     }
 }
 
+/// Smallest window the layout stays usable at: sidebar, track list and the
+/// player bar all fit, and the narrow-width breakpoints still apply.
+const MIN_WINDOW_WIDTH: f64 = 720.0;
+const MIN_WINDOW_HEIGHT: f64 = 480.0;
+
 fn create_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     if app.get_webview_window("main").is_some() {
         return Ok(());
@@ -1253,6 +1341,7 @@ fn create_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
         .title("Brook")
         .inner_size(1280.0, 800.0)
+        .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .resizable(true)
         .build()
         .map_err(|error| error.to_string())?;
