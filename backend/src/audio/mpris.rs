@@ -347,13 +347,24 @@ fn forward_events(app: AppHandle, covers_dir: PathBuf, tx: mpsc::UnboundedSender
         if !should_emit {
             return;
         }
-        let pos = std::time::Duration::from_secs_f64(position_secs);
+        let Some(pos) = position_duration(position_secs) else {
+            return;
+        };
         let _ = tx_pos.send(MprisUpdate::Position(pos));
         // Also push the current volume so playerctl's volume reflects reality.
         let state = app_for_volume.state::<AppState>();
         let vol = state.audio.state().volume as f64;
         let _ = tx_pos.send(MprisUpdate::Volume(vol));
     });
+}
+
+/// A playback position as a `Duration`. NaN, infinite, and out-of-range
+/// values return `None` instead of panicking. Negative values clamp to zero.
+fn position_duration(secs: f64) -> Option<std::time::Duration> {
+    if secs.is_nan() {
+        return None;
+    }
+    std::time::Duration::try_from_secs_f64(secs.max(0.0)).ok()
 }
 
 fn track_from_playback_event(payload: &str) -> Option<Track> {
@@ -402,4 +413,29 @@ fn path_to_file_url(path: &std::path::Path) -> Result<String, ()> {
         }
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::position_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn position_duration_converts_finite_seconds() {
+        assert_eq!(position_duration(0.0), Some(Duration::ZERO));
+        assert_eq!(position_duration(1.5), Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn position_duration_clamps_negative_to_zero() {
+        assert_eq!(position_duration(-3.0), Some(Duration::ZERO));
+        assert_eq!(position_duration(f64::NEG_INFINITY), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn position_duration_rejects_values_that_would_panic() {
+        assert_eq!(position_duration(f64::NAN), None);
+        assert_eq!(position_duration(f64::INFINITY), None);
+        assert_eq!(position_duration(f64::MAX), None);
+    }
 }

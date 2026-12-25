@@ -598,6 +598,9 @@ fn apply_play_argv(app: &tauri::AppHandle, argv: &[String]) -> bool {
 
 const RELEASE_REPO: &str = "5kyguy/brook";
 
+/// HTTPS only, including redirects, and TLS 1.2 or newer.
+const CURL_HTTPS_ARGS: [&str; 5] = ["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"];
+
 /// Replace this AppImage with the latest GitHub release. The library stays.
 /// A running player is asked to quit. The mounted file is deleted after it exits.
 fn update() -> Result<(), String> {
@@ -667,13 +670,7 @@ fn update() -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-    std::fs::write(&launcher, launcher_script(&dest))
-        .map_err(|error| format!("could not write {}: {error}", launcher.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
-    }
+    write_file_atomic(&launcher, &launcher_script(&dest), 0o755)?;
 
     schedule_old_appimage_removal(&current);
     let _ = std::process::Command::new(&dest).arg("--quit").status();
@@ -708,6 +705,7 @@ fn system_command(program: &str) -> std::process::Command {
 fn fetch_latest_release() -> Result<GithubRelease, String> {
     let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
     let output = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args([
             "-fsSL",
             "--max-time",
@@ -750,6 +748,7 @@ fn release_asset<'a>(assets: &'a [GithubAsset], arch: &str) -> Result<&'a Github
 
 fn curl_to_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
     let status = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args(["-fL", "--retry", "3", "--max-time", "300", "-o"])
         .arg(dest)
         .arg(url)
@@ -762,7 +761,9 @@ fn curl_to_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Check `SHA256SUMS` when the release published one. A missing file is fine.
+/// Check the download against the release `SHA256SUMS`. A missing file, a
+/// missing entry, or a mismatch stops the update: an unverified AppImage is
+/// never installed.
 fn verify_release_checksum(
     path: &std::path::Path,
     filename: &str,
@@ -770,40 +771,100 @@ fn verify_release_checksum(
 ) -> Result<(), String> {
     let url = format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}/SHA256SUMS");
     let output = system_command("curl")
+        .args(CURL_HTTPS_ARGS)
         .args(["-fsSL", "--max-time", "30", &url])
         .output()
         .map_err(|error| format!("could not run curl: {error}"))?;
     if !output.status.success() {
-        return Ok(());
+        return Err(format!(
+            "could not download SHA256SUMS for {tag}; refusing to install an unverified AppImage"
+        ));
     }
     let sums = String::from_utf8_lossy(&output.stdout);
-    let expected = sums.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        (name == filename).then(|| hash.to_string())
-    });
-    let Some(expected) = expected else {
-        return Err(format!("no checksum entry for {filename}"));
+    let Some(expected) = checksum_for(&sums, filename) else {
+        return Err(format!(
+            "no checksum entry for {filename} in SHA256SUMS; refusing to install"
+        ));
     };
     let hashed = system_command("sha256sum")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|error| format!("could not run sha256sum: {error}"))?;
     if !hashed.status.success() {
-        return Err("checksum verification failed".to_string());
+        return Err("could not hash the downloaded AppImage".to_string());
     }
     let actual = String::from_utf8_lossy(&hashed.stdout);
     let actual = actual.split_whitespace().next().unwrap_or("");
-    if actual.eq_ignore_ascii_case(&expected) {
+    if checksum_matches(actual, &expected) {
         Ok(())
     } else {
-        Err("checksum verification failed".to_string())
+        Err(format!(
+            "checksum mismatch for {filename}; refusing to install"
+        ))
     }
 }
 
+/// The SHA-256 listed for `filename` in a `SHA256SUMS` file, lowercased.
+/// Accepts `<hash>  name`, `<hash> *name`, and an optional leading `./`.
+/// Lines without a 64-digit hex hash and one name are skipped.
+fn checksum_for(sums: &str, filename: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        if parts.next().is_some() || !is_sha256_hex(hash) {
+            return None;
+        }
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
+        (name == filename).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checksum_matches(actual: &str, expected: &str) -> bool {
+    is_sha256_hex(actual) && actual.eq_ignore_ascii_case(expected)
+}
+
+/// Write `contents` to a temp file beside `path`, then rename it into place,
+/// so a failed write never leaves a truncated launcher behind.
+fn write_file_atomic(path: &std::path::Path, contents: &str, mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("could not find the folder for {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("invalid file name: {}", path.display()))?;
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not write {}: {error}", path.display())
+    })
+}
+
 fn launcher_script(appimage: &std::path::Path) -> String {
-    let path = appimage.display().to_string().replace('"', "\\\"");
+    let path = bash_double_quote_escape(&appimage.display().to_string());
     format!(
         r#"#!/usr/bin/env bash
 # brook-cli: uninstall
@@ -833,6 +894,18 @@ done
 exec "$APPIMAGE" "$@"
 "#
     )
+}
+
+/// Escape a value for a bash double-quoted string.
+fn bash_double_quote_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn schedule_old_appimage_removal(old: &std::path::Path) {
@@ -1011,12 +1084,22 @@ fn recorded_appimage(text: &str) -> Option<std::path::PathBuf> {
 }
 
 fn xdg_data_home() -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
-        if !path.is_empty() {
-            return Some(std::path::PathBuf::from(path));
+    xdg_data_home_from(std::env::var_os("XDG_DATA_HOME"), dirs::home_dir())
+}
+
+/// The XDG Base Directory spec says relative paths are invalid and must be
+/// ignored, so an empty or relative `XDG_DATA_HOME` falls back to
+/// `$HOME/.local/share`.
+fn xdg_data_home_from(
+    env: Option<std::ffi::OsString>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = env.map(std::path::PathBuf::from) {
+        if path.is_absolute() {
+            return Some(path);
         }
     }
-    dirs::home_dir().map(|home| home.join(".local/share"))
+    home.map(|home| home.join(".local/share"))
 }
 
 /// `true` when the path is gone. A missing file counts as success.
@@ -1164,5 +1247,126 @@ mod tests {
         assert!(script.contains("APPIMAGE=\"/tmp/Applications/Brook_0.1.2_amd64.AppImage\""));
         assert!(script.contains("brook-cli: uninstall"));
         assert!(script.contains("--uninstall"));
+    }
+
+    #[test]
+    fn launcher_script_escapes_shell_metacharacters_in_the_path() {
+        let script = super::launcher_script(std::path::Path::new(
+            "/tmp/a \"b\" $(touch x) `id` \\/Brook_0.1.2_amd64.AppImage",
+        ));
+        assert!(script.contains(
+            r#"APPIMAGE="/tmp/a \"b\" \$(touch x) \`id\` \\/Brook_0.1.2_amd64.AppImage""#
+        ));
+    }
+
+    const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn checksum_for_matches_the_bare_file_name() {
+        let sums = format!(
+            "{HASH_B}  Brook_0.1.4_aarch64.AppImage\n{HASH_A}  Brook_0.1.4_amd64.AppImage\n"
+        );
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_strips_a_leading_dot_slash_and_binary_marker() {
+        let sums = format!("{HASH_A}  ./Brook_0.1.4_amd64.AppImage\n");
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+        let sums = format!("{HASH_A} *./Brook_0.1.4_amd64.AppImage\n");
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_lowercases_the_hash() {
+        let sums = format!("{}  Brook_0.1.4_amd64.AppImage\n", HASH_A.to_uppercase());
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_A)
+        );
+    }
+
+    #[test]
+    fn checksum_for_reports_a_missing_entry() {
+        let sums = format!("{HASH_A}  Brook_0.1.3_amd64.AppImage\n");
+        assert!(super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").is_none());
+        assert!(super::checksum_for("", "Brook_0.1.4_amd64.AppImage").is_none());
+        // A different directory is not the same file.
+        let sums = format!("{HASH_A}  dist/Brook_0.1.4_amd64.AppImage\n");
+        assert!(super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").is_none());
+    }
+
+    #[test]
+    fn checksum_for_skips_malformed_lines() {
+        let sums = format!(
+            "garbage\nnothex  Brook_0.1.4_amd64.AppImage\n{}  Brook_0.1.4_amd64.AppImage\n{HASH_A}  Brook_0.1.4_amd64.AppImage extra\n{HASH_B}  Brook_0.1.4_amd64.AppImage\n",
+            &HASH_A[..63]
+        );
+        assert_eq!(
+            super::checksum_for(&sums, "Brook_0.1.4_amd64.AppImage").as_deref(),
+            Some(HASH_B)
+        );
+    }
+
+    #[test]
+    fn checksum_matches_rejects_a_mismatch() {
+        assert!(super::checksum_matches(HASH_A, HASH_A));
+        assert!(super::checksum_matches(&HASH_A.to_uppercase(), HASH_A));
+        assert!(!super::checksum_matches(HASH_B, HASH_A));
+        assert!(!super::checksum_matches("", HASH_A));
+    }
+
+    #[test]
+    fn xdg_data_home_ignores_relative_and_empty_values() {
+        let home = Some(std::path::PathBuf::from("/home/u"));
+        let fallback = Some(std::path::PathBuf::from("/home/u/.local/share"));
+        assert_eq!(
+            super::xdg_data_home_from(Some("/data".into()), home.clone()),
+            Some(std::path::PathBuf::from("/data"))
+        );
+        assert_eq!(
+            super::xdg_data_home_from(Some("relative/share".into()), home.clone()),
+            fallback
+        );
+        assert_eq!(
+            super::xdg_data_home_from(Some("".into()), home.clone()),
+            fallback
+        );
+        assert_eq!(super::xdg_data_home_from(None, home.clone()), fallback);
+        assert_eq!(super::xdg_data_home_from(Some("rel".into()), None), None);
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_the_file_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("brook-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("brook");
+        std::fs::write(&path, "old").unwrap();
+        super::write_file_atomic(&path, "new", 0o755).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name() != "brook")
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

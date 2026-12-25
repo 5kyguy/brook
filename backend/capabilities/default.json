@@ -3,5 +3,11 @@
     "identifier": "default",
     "description": "Default capabilities for Brook",
     "windows": ["main"],
-    "permissions": ["core:default", "opener:default"]
+    "permissions": [
+        "core:default",
+        {
+            "identifier": "opener:allow-open-url",
+            "allow": [{ "url": "https://github.com/5kyguy" }, { "url": "https://github.com/5kyguy/brook" }]
+        }
+    ]
 }
