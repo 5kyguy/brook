@@ -492,9 +492,7 @@ fn round_half_even_hundredths(value: f64) -> i64 {
     let floor = scaled.floor();
     let diff = scaled - floor;
     let mut whole = floor as i64;
-    if diff > 0.5 + 1e-8 {
-        whole += 1;
-    } else if (diff - 0.5).abs() <= 1e-8 && whole % 2 != 0 {
+    if diff > 0.5 + 1e-8 || ((diff - 0.5).abs() <= 1e-8 && whole % 2 != 0) {
         whole += 1;
     }
     whole
@@ -795,15 +793,12 @@ mod tests {
         let deadline = Instant::now() + timeout;
         let mut latest = String::new();
         while Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(revision) => {
-                    let matched = revision == expected;
-                    latest = revision;
-                    if matched {
-                        return latest;
-                    }
+            if let Ok(revision) = rx.recv_timeout(Duration::from_millis(200)) {
+                let matched = revision == expected;
+                latest = revision;
+                if matched {
+                    return latest;
                 }
-                Err(_) => {}
             }
         }
         latest

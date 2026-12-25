@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +39,7 @@ jobs:
           fi
           pkg="$(jq -r .version package.json)"
           conf="$(jq -r .version backend/tauri.conf.json)"
-          cargo="$(awk -F'"' '/^version/ { print $2; exit }' backend/Cargo.toml)"
+          cargo="$(awk '/^\[/{in_pkg=($0=="[package]")} in_pkg && /^version[[:space:]]*=/{split($0,a,"\""); print a[2]; exit}' backend/Cargo.toml)"
           lock="$(awk '/^name = "brook"$/ { getline; gsub(/"/, "", $3); print $3; exit }' backend/Cargo.lock)"
           fail=0
           for pair in "package.json=$pkg" "backend/tauri.conf.json=$conf" "backend/Cargo.toml=$cargo" "backend/Cargo.lock=$lock"; do
@@ -49,10 +50,13 @@ jobs:
           done
           if [ "$fail" -ne 0 ]; then exit 1; fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [[ "$ver" == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
 
       - name: Extract CHANGELOG notes
+        env:
+          VER: ${{ steps.version.outputs.version }}
         run: |
-          ver="${{ steps.version.outputs.version }}"
+          ver="$VER"
           awk -v ver="$ver" '
             BEGIN { p = 0 }
             /^## / {
@@ -145,7 +149,7 @@ jobs:
           releaseName: Brook ${{ github.ref_name }}
           releaseBody: Draft; notes are applied before publish.
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
           projectPath: backend
           args: --bundles appimage
       - name: Attach SHA256SUMS and publish
@@ -159,6 +163,7 @@ jobs:
             echo "::error::expected exactly one AppImage, found ${#files[@]}"
             exit 1
           fi
-          (cd "$dir" && sha256sum -- ./*.AppImage > SHA256SUMS && sha256sum -c SHA256SUMS)
+          base="$(basename "${files[0]}")"
+          (cd "$dir" && sha256sum -- "$base" > SHA256SUMS && sha256sum -c SHA256SUMS)
           gh release upload "${GITHUB_REF_NAME}" "$dir/SHA256SUMS" --clobber
           gh release edit "${GITHUB_REF_NAME}" --notes-file release-body.md --draft=false
