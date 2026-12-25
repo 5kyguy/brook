@@ -25,9 +25,9 @@ export async function setMusicRoot(path: string): Promise<string> {
   return invoke<string>("set_music_root", { path });
 }
 
-export async function startLibraryScan(): Promise<void> {
+export async function startLibraryScan(allowLargeDrop = false): Promise<void> {
   requireTauri();
-  await invoke("start_library_scan");
+  await invoke("start_library_scan", { allowLargeDrop });
 }
 
 export async function getLibraryFacets(): Promise<LibraryFacets> {
@@ -40,12 +40,13 @@ export async function getLibraryFacets(): Promise<LibraryFacets> {
  * Rejects with the backend's `library:scan-error` message, or with a
  * timeout error when the backend stops sending scan events.
  */
-export async function scanLibrary(): Promise<void> {
+export async function scanLibrary(options?: { allowLargeDrop?: boolean }): Promise<void> {
   requireTauri();
-  await runScanAndWait(startLibraryScan, {
+  const allowLargeDrop = options?.allowLargeDrop ?? false;
+  await runScanAndWait(() => startLibraryScan(allowLargeDrop), {
     onProgress: (handler) => onScanProgress(() => handler()),
     onComplete: (handler) => onScanComplete(() => handler()),
-    onError: (handler) => onScanError((payload) => handler(payload.message)),
+    onError: (handler) => onScanError((payload) => handler(payload.message, payload.code)),
   });
 }
 

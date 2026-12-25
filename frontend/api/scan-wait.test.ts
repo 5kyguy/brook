@@ -19,7 +19,7 @@ function fakeSource(): { source: ScanEventSource; handlers: Handlers } {
     source: {
       onProgress: async (h) => ((handlers.progress = h), unlisten),
       onComplete: async (h) => ((handlers.complete = h), unlisten),
-      onError: async (h) => ((handlers.error = h), unlisten),
+      onError: async (h) => ((handlers.error = (message) => h(message)), unlisten),
     },
   };
 }
@@ -74,5 +74,21 @@ describe("runScanAndWait", () => {
       60,
     );
     await expect(run).resolves.toBeUndefined();
+  });
+
+  test("cleans up listeners that registered before Promise.all rejects", async () => {
+    const handlers: Handlers = { unlistened: 0 };
+    const unlisten = () => {
+      handlers.unlistened += 1;
+    };
+    const source: ScanEventSource = {
+      onProgress: async (h) => ((handlers.progress = h), unlisten),
+      onComplete: async () => {
+        throw new Error("listen failed");
+      },
+      onError: async (h) => ((handlers.error = (message) => h(message)), unlisten),
+    };
+    await expect(runScanAndWait(async () => {}, source)).rejects.toThrow("listen failed");
+    expect(handlers.unlistened).toBeGreaterThanOrEqual(1);
   });
 });

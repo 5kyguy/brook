@@ -446,19 +446,19 @@ async function boot(): Promise<void> {
     );
   });
 
-  void api.events.onScanComplete(() => {
+  void api.events.onScanComplete((payload) => {
     devLog("boot", `library:scan-progress events received: ${scanProgressEvents}`);
     scanProgressEvents = 0;
     void (async () => {
       await afterLibraryScan();
-      libraryPage.setScanStatus("");
+      libraryPage.setScanStatus(payload.warning ?? "");
     })();
   });
 
   void api.events.onScanError((payload) => {
     devLog("boot", `library:scan-error: ${payload.message}`);
     scanProgressEvents = 0;
-    libraryPage.setScanError(payload.message);
+    libraryPage.setScanError(payload.message, payload.code);
     // A refused prune still upserted new and changed files; show them.
     void afterLibraryScan().catch((error: unknown) => {
       devLog("boot", `refresh after scan error failed: ${String(error)}`);

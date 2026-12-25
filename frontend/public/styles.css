@@ -5132,6 +5132,11 @@ img[src=''] {
     display: none;
 }
 
+.library-scan-retry:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
 #page-library.library-local-open .library-page-toolbar {
     display: none;
 }

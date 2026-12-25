@@ -21,11 +21,21 @@ pub const STEEP_DROP_MIN_TRACKS: usize = 10;
 pub enum PruneRefusal {
     /// The walk returned no audio files (empty folder or unmounted drive).
     EmptyWalk,
-    /// Some directories or files could not be read during the walk.
-    IncompleteWalk,
     /// More than half of a library of at least [`STEEP_DROP_MIN_TRACKS`]
     /// tracks disappeared in one scan.
     SteepDrop,
+}
+
+/// True when `id` is exactly `prefix` or lives under `prefix/`.
+/// `/music/a` does not match `/music/ab`.
+pub fn track_id_under_prefix(id: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    id == prefix
+        || id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Result of [`Database::reconcile_seen_tracks`].
@@ -41,26 +51,30 @@ pub struct ReconcileOutcome {
     pub restored: usize,
     /// Tracks newly marked missing (0 when refused).
     pub marked_missing: usize,
+    /// Unseen active tracks kept because they sit under an unreadable path.
+    pub protected: usize,
     pub refused: Option<PruneRefusal>,
 }
 
 /// Decide whether marking `unseen` of `active_before` tracks missing is safe.
+/// `unseen` here is the count that would actually be marked, after protecting
+/// tracks under unreadable directories.
 pub fn prune_refusal(
     seen: usize,
     active_before: usize,
     unseen: usize,
-    walk_complete: bool,
+    allow_large_drop: bool,
 ) -> Option<PruneRefusal> {
     if unseen == 0 {
         return None;
     }
-    if !walk_complete {
-        return Some(PruneRefusal::IncompleteWalk);
-    }
     if seen == 0 {
         return Some(PruneRefusal::EmptyWalk);
     }
-    if active_before >= STEEP_DROP_MIN_TRACKS && unseen.saturating_mul(2) > active_before {
+    if !allow_large_drop
+        && active_before >= STEEP_DROP_MIN_TRACKS
+        && unseen.saturating_mul(2) > active_before
+    {
         return Some(PruneRefusal::SteepDrop);
     }
     None
@@ -142,7 +156,10 @@ impl Database {
                 .map_err(|e| e.to_string())?;
         }
         self.conn
-            .execute_batch("CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing);")
+            .execute_batch(
+                "DROP INDEX IF EXISTS idx_tracks_missing;
+                 CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing) WHERE missing != 0;",
+            )
             .map_err(|e| e.to_string())
     }
 
@@ -306,18 +323,22 @@ impl Database {
     ///
     /// Seen ids go into a temp table (no bound-parameter limit), previously
     /// missing tracks that are back get restored, and unseen available tracks
-    /// are marked `missing` instead of deleted. Marking is skipped when the
-    /// walk was incomplete or the drop looks like an unmounted or emptied
-    /// folder (see [`prune_refusal`]); restores always apply.
+    /// are marked `missing` instead of deleted. Tracks under `unreadable_prefixes`
+    /// stay available. Marking is skipped when the walk found nothing or the
+    /// drop looks like a mass disappearance (see [`prune_refusal`]); restores
+    /// always apply. `allow_large_drop` skips the steep-drop refusal.
     pub fn reconcile_seen_tracks(
         &mut self,
         seen_ids: &[String],
-        walk_complete: bool,
+        unreadable_prefixes: &[String],
+        allow_large_drop: bool,
     ) -> Result<ReconcileOutcome, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS scan_seen_ids (id TEXT PRIMARY KEY) WITHOUT ROWID;
-             DELETE FROM scan_seen_ids;",
+             DELETE FROM scan_seen_ids;
+             CREATE TEMP TABLE IF NOT EXISTS scan_protected_prefixes (prefix TEXT PRIMARY KEY) WITHOUT ROWID;
+             DELETE FROM scan_protected_prefixes;",
         )
         .map_err(|e| e.to_string())?;
         {
@@ -326,6 +347,14 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             for id in seen_ids {
                 insert.execute(params![id]).map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO scan_protected_prefixes (prefix) VALUES (?1)")
+                .map_err(|e| e.to_string())?;
+            for prefix in unreadable_prefixes {
+                insert.execute(params![prefix]).map_err(|e| e.to_string())?;
             }
         }
 
@@ -346,6 +375,21 @@ impl Database {
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        let protected: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tracks t
+                 WHERE t.missing = 0
+                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = t.id)
+                   AND EXISTS (
+                     SELECT 1 FROM scan_protected_prefixes p
+                     WHERE p.prefix = ''
+                        OR t.id = p.prefix
+                        OR substr(t.id, 1, length(p.prefix) + 1) = p.prefix || '/'
+                   )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         let restored = tx
             .execute(
                 "UPDATE tracks SET missing = 0, missing_since = NULL
@@ -357,13 +401,21 @@ impl Database {
         let seen = seen.max(0) as usize;
         let active_before = active_before.max(0) as usize;
         let unseen = unseen.max(0) as usize;
-        let refused = prune_refusal(seen, active_before, unseen, walk_complete);
+        let protected = protected.max(0) as usize;
+        let markable = unseen.saturating_sub(protected);
+        let refused = prune_refusal(seen, active_before, markable, allow_large_drop);
 
-        let marked_missing = if refused.is_none() && unseen > 0 {
+        let marked_missing = if refused.is_none() && markable > 0 {
             tx.execute(
                 "UPDATE tracks SET missing = 1, missing_since = ?1
                  WHERE missing = 0
-                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = tracks.id)",
+                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = tracks.id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM scan_protected_prefixes p
+                     WHERE p.prefix = ''
+                        OR tracks.id = p.prefix
+                        OR substr(tracks.id, 1, length(p.prefix) + 1) = p.prefix || '/'
+                   )",
                 params![now_ms()],
             )
             .map_err(|e| e.to_string())?
@@ -373,6 +425,8 @@ impl Database {
 
         tx.execute("DELETE FROM scan_seen_ids", [])
             .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM scan_protected_prefixes", [])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(ReconcileOutcome {
@@ -381,8 +435,27 @@ impl Database {
             unseen,
             restored,
             marked_missing,
+            protected,
             refused,
         })
+    }
+
+    /// Playback and queue loads use this so a missing file fails with a clear
+    /// message instead of a decoder error. Stats and `get_track` still see
+    /// missing rows so history stays intact.
+    pub fn ensure_track_available(&self, id: &str) -> Result<(), String> {
+        let missing: i64 = self
+            .conn
+            .query_row(
+                "SELECT missing FROM tracks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Track not found: {id} ({e})"))?;
+        if missing != 0 {
+            return Err("file unavailable".into());
+        }
+        Ok(())
     }
 
     pub fn begin_batch(&mut self) -> Result<(), String> {
@@ -1921,7 +1994,7 @@ mod tests {
         seed_tracks(&mut db, &all);
         attach_user_data(&db, &all[0]);
 
-        let outcome = db.reconcile_seen_tracks(&all[1..], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
         assert_eq!(outcome.refused, None);
         assert_eq!(outcome.marked_missing, 1);
         assert_eq!(missing_flag(&db, &all[0]), 1);
@@ -1946,16 +2019,16 @@ mod tests {
         let all = ids("t", 4);
         seed_tracks(&mut db, &all);
         attach_user_data(&db, &all[0]);
-        db.reconcile_seen_tracks(&all[1..], true).unwrap();
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
 
         // Unchanged file comes back: the scan skips the upsert, reconcile restores it.
-        let outcome = db.reconcile_seen_tracks(&all, true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&all, &[], false).unwrap();
         assert_eq!(outcome.restored, 1);
         assert_eq!(missing_flag(&db, &all[0]), 0);
         assert_eq!(db.get_favorites().unwrap().len(), 1);
 
         // Changed file comes back through upsert, which also clears the flag.
-        db.reconcile_seen_tracks(&all[1..], true).unwrap();
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
         db.upsert_track(&scan_file(&all[0]), &TrackMetadata::default())
             .unwrap();
         assert_eq!(missing_flag(&db, &all[0]), 0);
@@ -1968,7 +2041,7 @@ mod tests {
         seed_tracks(&mut db, &all);
         attach_user_data(&db, &all[0]);
 
-        let outcome = db.reconcile_seen_tracks(&[], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&[], &[], false).unwrap();
         assert_eq!(outcome.refused, Some(PruneRefusal::EmptyWalk));
         assert_eq!(outcome.marked_missing, 0);
         assert_eq!(db.get_tracks_count(None).unwrap(), 3);
@@ -1978,23 +2051,26 @@ mod tests {
     #[test]
     fn empty_walk_on_empty_library_is_not_an_error() {
         let mut db = open_test_db();
-        let outcome = db.reconcile_seen_tracks(&[], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&[], &[], false).unwrap();
         assert_eq!(outcome.refused, None);
     }
 
     #[test]
-    fn incomplete_walk_refuses_but_still_restores() {
+    fn unreadable_prefix_protects_only_that_subtree_and_still_restores() {
         let mut db = open_test_db();
         let all = ids("t", 4);
         seed_tracks(&mut db, &all);
-        db.reconcile_seen_tracks(&all[1..], true).unwrap();
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
         assert_eq!(missing_flag(&db, &all[0]), 1);
 
-        let outcome = db.reconcile_seen_tracks(&all[..2], false).unwrap();
-        assert_eq!(outcome.refused, Some(PruneRefusal::IncompleteWalk));
-        assert_eq!(outcome.marked_missing, 0);
+        let outcome = db
+            .reconcile_seen_tracks(&all[..2], &[all[2].clone()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
         assert_eq!(outcome.restored, 1);
-        assert_eq!(db.get_tracks_count(None).unwrap(), 4);
+        assert_eq!(missing_flag(&db, &all[0]), 0);
+        assert_eq!(missing_flag(&db, &all[2]), 0);
+        assert_eq!(missing_flag(&db, &all[3]), 1);
     }
 
     #[test]
@@ -2003,12 +2079,12 @@ mod tests {
         let all = ids("t", 20);
         seed_tracks(&mut db, &all);
 
-        let outcome = db.reconcile_seen_tracks(&all[..9], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&all[..9], &[], false).unwrap();
         assert_eq!(outcome.refused, Some(PruneRefusal::SteepDrop));
         assert_eq!(outcome.unseen, 11);
         assert_eq!(db.get_tracks_count(None).unwrap(), 20);
 
-        let outcome = db.reconcile_seen_tracks(&all[..10], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&all[..10], &[], false).unwrap();
         assert_eq!(outcome.refused, None);
         assert_eq!(outcome.marked_missing, 10);
         assert_eq!(db.get_tracks_count(None).unwrap(), 10);
@@ -2017,15 +2093,15 @@ mod tests {
     #[test]
     fn prune_refusal_thresholds() {
         assert_eq!(prune_refusal(5, 5, 0, false), None);
-        assert_eq!(prune_refusal(0, 3, 3, true), Some(PruneRefusal::EmptyWalk));
-        assert_eq!(prune_refusal(1, 3, 2, true), None);
-        assert_eq!(prune_refusal(4, 9, 5, true), None);
-        assert_eq!(prune_refusal(5, 10, 5, true), None);
-        assert_eq!(prune_refusal(4, 10, 6, true), Some(PruneRefusal::SteepDrop));
+        assert_eq!(prune_refusal(0, 3, 3, false), Some(PruneRefusal::EmptyWalk));
+        assert_eq!(prune_refusal(1, 3, 2, false), None);
+        assert_eq!(prune_refusal(4, 9, 5, false), None);
+        assert_eq!(prune_refusal(5, 10, 5, false), None);
         assert_eq!(
-            prune_refusal(9, 10, 1, false),
-            Some(PruneRefusal::IncompleteWalk)
+            prune_refusal(4, 10, 6, false),
+            Some(PruneRefusal::SteepDrop)
         );
+        assert_eq!(prune_refusal(4, 10, 6, true), None);
     }
 
     #[test]
@@ -2034,11 +2110,83 @@ mod tests {
         let all = ids("t", 40_000);
         seed_tracks(&mut db, &all);
 
-        let outcome = db.reconcile_seen_tracks(&all[100..], true).unwrap();
+        let outcome = db.reconcile_seen_tracks(&all[100..], &[], false).unwrap();
         assert_eq!(outcome.seen, 39_900);
         assert_eq!(outcome.marked_missing, 100);
         assert_eq!(db.get_tracks_count(None).unwrap(), 39_900);
         assert_eq!(missing_flag(&db, &all[0]), 1);
         assert_eq!(missing_flag(&db, &all[100]), 0);
+    }
+
+    #[test]
+    fn unreadable_lost_found_protects_only_tracks_under_it() {
+        let mut db = open_test_db();
+        seed_tracks(
+            &mut db,
+            &[
+                "lost+found/hidden.flac".into(),
+                "album/keep.flac".into(),
+                "album/gone.flac".into(),
+            ],
+        );
+
+        let outcome = db
+            .reconcile_seen_tracks(&["album/keep.flac".into()], &["lost+found".into()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.protected, 1);
+        assert_eq!(outcome.marked_missing, 1);
+        assert_eq!(missing_flag(&db, "lost+found/hidden.flac"), 0);
+        assert_eq!(missing_flag(&db, "album/keep.flac"), 0);
+        assert_eq!(missing_flag(&db, "album/gone.flac"), 1);
+    }
+
+    #[test]
+    fn unreadable_prefix_does_not_protect_sibling_with_shared_stem() {
+        let mut db = open_test_db();
+        seed_tracks(
+            &mut db,
+            &[
+                "a/track.flac".into(),
+                "ab/track.flac".into(),
+                "keep.flac".into(),
+            ],
+        );
+
+        let outcome = db
+            .reconcile_seen_tracks(&["keep.flac".into()], &["a".into()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(missing_flag(&db, "a/track.flac"), 0);
+        assert_eq!(missing_flag(&db, "ab/track.flac"), 1);
+        assert!(!track_id_under_prefix("ab/track.flac", "a"));
+        assert!(track_id_under_prefix("a/track.flac", "a"));
+        assert!(track_id_under_prefix("a", "a"));
+    }
+
+    #[test]
+    fn large_drop_override_marks_missing_and_keeps_user_data() {
+        let mut db = open_test_db();
+        let all = ids("t", 20);
+        seed_tracks(&mut db, &all);
+        attach_user_data(&db, &all[19]);
+
+        let refused = db.reconcile_seen_tracks(&all[..9], &[], false).unwrap();
+        assert_eq!(refused.refused, Some(PruneRefusal::SteepDrop));
+        assert_eq!(missing_flag(&db, &all[19]), 0);
+
+        let outcome = db.reconcile_seen_tracks(&all[..9], &[], true).unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.marked_missing, 11);
+        assert_eq!(missing_flag(&db, &all[19]), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM favorites"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM playlist_tracks"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM play_history"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM listening_stats"), 1);
+        assert!(db
+            .ensure_track_available(&all[19])
+            .unwrap_err()
+            .contains("file unavailable"));
+        db.ensure_track_available(&all[0]).unwrap();
     }
 }

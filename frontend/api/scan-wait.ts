@@ -12,10 +12,20 @@ export class ScanTimeoutError extends Error {
 
 export type Unlisten = () => void;
 
+export class ScanFailedError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = "ScanFailedError";
+    this.code = code;
+  }
+}
+
 export interface ScanEventSource {
   onProgress(handler: () => void): Promise<Unlisten>;
   onComplete(handler: () => void): Promise<Unlisten>;
-  onError(handler: (message: string) => void): Promise<Unlisten>;
+  onError(handler: (message: string, code?: string) => void): Promise<Unlisten>;
 }
 
 /**
@@ -49,11 +59,23 @@ export async function runScanAndWait(
     timer = setTimeout(() => finish(new ScanTimeoutError()), idleTimeoutMs);
   };
 
-  const unlisteners = await Promise.all([
+  const subscriptions = await Promise.allSettled([
     source.onProgress(armIdleTimer),
     source.onComplete(() => finish()),
-    source.onError((message) => finish(new Error(message || "Library scan failed."))),
+    source.onError((message, code) =>
+      finish(new ScanFailedError(message || "Library scan failed.", code)),
+    ),
   ]);
+  const unlisteners: Unlisten[] = [];
+  let subscribeError: unknown;
+  for (const result of subscriptions) {
+    if (result.status === "fulfilled") unlisteners.push(result.value);
+    else if (subscribeError === undefined) subscribeError = result.reason;
+  }
+  if (subscribeError !== undefined) {
+    for (const unlisten of unlisteners) unlisten();
+    throw subscribeError instanceof Error ? subscribeError : new Error(String(subscribeError));
+  }
 
   try {
     armIdleTimer();
