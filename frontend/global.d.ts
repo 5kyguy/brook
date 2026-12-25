@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 declare const __BROOK_VERSION__: string;
 
 declare module "*?svg&icon" {

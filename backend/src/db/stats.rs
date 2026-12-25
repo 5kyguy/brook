@@ -63,6 +63,7 @@ impl Database {
                  FROM play_history ph
                  INNER JOIN tracks t ON t.id = ph.track_id
                  WHERE ph.played_at >= ?1 AND ph.played_at < ?2
+                   AND t.missing = 0
                  GROUP BY ph.track_id
                  ORDER BY COUNT(*) DESC, SUM(ph.duration_listened) DESC
                  LIMIT ?3",
@@ -114,8 +115,8 @@ impl Database {
     }
 
     pub fn get_yearly_wrap(&self, year: i32) -> Result<YearlyWrap, String> {
-        let start = year_start_ms(year);
-        let end = year_start_ms(year + 1);
+        let (start, end) = super::dates::local_year_bounds(year)
+            .ok_or_else(|| format!("Year out of range: {year}"))?;
         let totals = self.query_totals(Some(start), Some(end))?;
         let top_tracks = self.query_top_tracks(Some(start), Some(end), 25)?;
         let top_artists = self.query_top_artists(Some(start), Some(end), 10)?;
@@ -478,15 +479,6 @@ fn is_full_listen(listened: f64, duration: f64) -> bool {
         return listened >= MIN_LISTEN_SECS;
     }
     listened >= duration * FULL_LISTEN_RATIO || listened >= duration - 3.0
-}
-
-fn year_start_ms(year: i32) -> i64 {
-    use chrono::{Local, NaiveDate, TimeZone};
-    let start = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
-    Local
-        .from_local_datetime(&start.and_hms_opt(0, 0, 0).unwrap())
-        .unwrap()
-        .timestamp_millis()
 }
 
 fn ranked_tracks_sql(

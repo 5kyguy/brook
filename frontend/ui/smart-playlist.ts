@@ -294,6 +294,8 @@ export function wireSmartPlaylistModal(
         close();
         onSaved({ playlistId: playlist.id, openAfterSave });
       } catch (error) {
+        // Keep the modal open so the user can fix the rule the backend rejected.
+        // errorMessage handles Tauri's plain-string rejections.
         console.error(error);
         showToast(errorMessage(error, "Could not save the smart playlist."), 5000, "error");
       } finally {

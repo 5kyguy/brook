@@ -392,6 +392,7 @@ fn load_pair_from(
     id: &str,
 ) -> Result<(crate::db::TrackRow, crate::models::Track), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.ensure_track_available(id)?;
     let row = db.get_track_row(id)?;
     let track = db.get_track(id)?;
     Ok((row, track))

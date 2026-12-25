@@ -271,6 +271,46 @@ pub struct ScanProgressPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ScanCompletePayload {
     pub track_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// `library:scan-error`: the scan failed or refused to mark tracks missing.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanErrorPayload {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// Failure from a library scan, with an optional machine-readable code.
+#[derive(Debug, Clone)]
+pub struct ScanFailure {
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl ScanFailure {
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    pub fn large_drop(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some("large_drop".into()),
+        }
+    }
+}
+
+impl From<String> for ScanFailure {
+    fn from(message: String) -> Self {
+        Self::message(message)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

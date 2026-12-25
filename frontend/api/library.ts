@@ -2,11 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type { LibraryFacets, Track, TrackFilter, TracksPage } from "../types";
 import { requireTauri } from "./client";
-import { onceScanComplete } from "./events";
+import { decodeCoverBatch, sniffImageMime, toCoverBytes, type RawCoverBytes } from "./cover-bytes";
+import { onScanComplete, onScanError, onScanProgress } from "./events";
+import { runScanAndWait } from "./scan-wait";
 
 export interface AlbumArtPayload {
-  data: number[];
+  data: Uint8Array<ArrayBuffer>;
   mimeType: string;
+}
+
+/** Cover commands answer with raw bytes; an empty body means no cover. */
+function toAlbumArt(raw: RawCoverBytes): AlbumArtPayload | null {
+  const data = toCoverBytes(raw);
+  if (data.byteLength === 0) return null;
+  return { data, mimeType: sniffImageMime(data) };
 }
 
 export async function getMusicRoot(): Promise<string> {
@@ -24,9 +33,9 @@ export async function setMusicRoot(path: string): Promise<string> {
   return invoke<string>("set_music_root", { path });
 }
 
-export async function startLibraryScan(): Promise<void> {
+export async function startLibraryScan(allowLargeDrop = false): Promise<void> {
   requireTauri();
-  await invoke("start_library_scan");
+  await invoke("start_library_scan", { allowLargeDrop });
 }
 
 export async function getLibraryFacets(): Promise<LibraryFacets> {
@@ -34,10 +43,19 @@ export async function getLibraryFacets(): Promise<LibraryFacets> {
   return invoke<LibraryFacets>("get_library_facets");
 }
 
-/** Resolves when the current or next background scan finishes. */
-export async function waitForLibraryScanComplete(): Promise<void> {
+/**
+ * Start a background scan (or join the one already running) and wait for it.
+ * Rejects with the backend's `library:scan-error` message, or with a
+ * timeout error when the backend stops sending scan events.
+ */
+export async function scanLibrary(options?: { allowLargeDrop?: boolean }): Promise<void> {
   requireTauri();
-  await onceScanComplete();
+  const allowLargeDrop = options?.allowLargeDrop ?? false;
+  await runScanAndWait(() => startLibraryScan(allowLargeDrop), {
+    onProgress: (handler) => onScanProgress(() => handler()),
+    onComplete: (handler) => onScanComplete(() => handler()),
+    onError: (handler) => onScanError((payload) => handler(payload.message, payload.code)),
+  });
 }
 
 export async function getTracks(filter?: TrackFilter): Promise<Track[]> {
@@ -64,13 +82,13 @@ export async function getTrack(id: string): Promise<Track> {
 
 export async function getAlbumArt(id: string): Promise<AlbumArtPayload | null> {
   requireTauri();
-  return invoke<AlbumArtPayload | null>("get_album_art", { id });
+  return toAlbumArt(await invoke<RawCoverBytes>("get_album_art", { id }));
 }
 
 /** Small (96px) list thumbnail. Cheaper over IPC than the full cover. */
 export async function getAlbumArtThumb(id: string): Promise<AlbumArtPayload | null> {
   requireTauri();
-  return invoke<AlbumArtPayload | null>("get_album_art_thumb", { id });
+  return toAlbumArt(await invoke<RawCoverBytes>("get_album_art_thumb", { id }));
 }
 
 export interface AlbumArtBatchItem {
@@ -81,7 +99,11 @@ export interface AlbumArtBatchItem {
 /** Resolve list thumbnails for many ids in one IPC round-trip. */
 export async function getAlbumArtBatch(ids: string[]): Promise<AlbumArtBatchItem[]> {
   requireTauri();
-  return invoke<AlbumArtBatchItem[]>("get_album_art_batch", { ids });
+  const raw = await invoke<RawCoverBytes>("get_album_art_batch", { ids });
+  return decodeCoverBatch(raw, ids.length).map((data, index) => ({
+    id: ids[index],
+    art: data ? { data, mimeType: sniffImageMime(data) } : null,
+  }));
 }
 
 export async function getFavorites(): Promise<Track[]> {

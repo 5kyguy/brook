@@ -84,7 +84,7 @@ export async function getTrackCoverUrl(
           resolve(COVER_PLACEHOLDER);
           return;
         }
-        const blob = new Blob([Uint8Array.from(art.data)], { type: art.mimeType });
+        const blob = new Blob([art.data], { type: art.mimeType });
         const url = URL.createObjectURL(blob);
         cache.set(trackId, url);
         resolve(url);
@@ -153,7 +153,7 @@ export function applyTrackCovers(container: HTMLElement): void {
         n.img.src = COVER_PLACEHOLDER;
         continue;
       }
-      const blob = new Blob([Uint8Array.from(art.data)], { type: art.mimeType });
+      const blob = new Blob([art.data], { type: art.mimeType });
       const url = URL.createObjectURL(blob);
       cache.set(n.id, url);
       n.img.src = url;

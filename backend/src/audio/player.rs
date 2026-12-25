@@ -483,6 +483,7 @@ fn replay_gain_scale(track_gain_db: Option<f64>, track_peak: Option<f64>) -> f32
 /// Open a track paused at `position_secs` (resume-on-launch). Opens the
 /// session, starts the sink paused, then seeks — `handle_seek` restarts the
 /// sink paused because `was_playing` is false here.
+#[allow(clippy::too_many_arguments)]
 fn handle_load_paused(
     app: &AppHandle,
     shared_state: &Arc<Mutex<PlaybackState>>,

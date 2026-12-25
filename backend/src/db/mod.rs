@@ -1,4 +1,5 @@
 pub mod charts;
+mod dates;
 pub mod stats;
 
 use std::path::Path;
@@ -12,6 +13,73 @@ use crate::models::{
     LibraryFacets, Playlist, PlaylistKind, SmartPlaylistConfig, Track, TrackFilter,
 };
 use crate::scanner::ScannedFile;
+
+/// Libraries smaller than this skip the steep-drop guard.
+pub const STEEP_DROP_MIN_TRACKS: usize = 10;
+
+/// Why a scan kept unseen tracks available instead of marking them missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneRefusal {
+    /// The walk returned no audio files (empty folder or unmounted drive).
+    EmptyWalk,
+    /// More than half of a library of at least [`STEEP_DROP_MIN_TRACKS`]
+    /// tracks disappeared in one scan.
+    SteepDrop,
+}
+
+/// True when `id` is exactly `prefix` or lives under `prefix/`.
+/// `/music/a` does not match `/music/ab`.
+pub fn track_id_under_prefix(id: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    id == prefix
+        || id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Result of [`Database::reconcile_seen_tracks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    /// Distinct ids the scan saw.
+    pub seen: usize,
+    /// Available (`missing = 0`) tracks before marking.
+    pub active_before: usize,
+    /// Available tracks the scan did not see.
+    pub unseen: usize,
+    /// Missing tracks that came back.
+    pub restored: usize,
+    /// Tracks newly marked missing (0 when refused).
+    pub marked_missing: usize,
+    /// Unseen active tracks kept because they sit under an unreadable path.
+    pub protected: usize,
+    pub refused: Option<PruneRefusal>,
+}
+
+/// Decide whether marking `unseen` of `active_before` tracks missing is safe.
+/// `unseen` here is the count that would actually be marked, after protecting
+/// tracks under unreadable directories.
+pub fn prune_refusal(
+    seen: usize,
+    active_before: usize,
+    unseen: usize,
+    allow_large_drop: bool,
+) -> Option<PruneRefusal> {
+    if unseen == 0 {
+        return None;
+    }
+    if seen == 0 {
+        return Some(PruneRefusal::EmptyWalk);
+    }
+    if !allow_large_drop
+        && active_before >= STEEP_DROP_MIN_TRACKS
+        && unseen.saturating_mul(2) > active_before
+    {
+        return Some(PruneRefusal::SteepDrop);
+    }
+    None
+}
 
 #[derive(Debug, Clone)]
 pub struct TrackRow {
@@ -66,7 +134,34 @@ impl Database {
         self.conn.execute_batch(sql).map_err(|e| e.to_string())?;
         self.migrate_stats_charts()?;
         self.migrate_track_genre()?;
-        self.migrate_smart_playlists()
+        self.migrate_smart_playlists()?;
+        self.migrate_track_availability()
+    }
+
+    /// Soft-delete columns for tracks whose file was not found by a scan.
+    /// Missing rows stay in `tracks` so `favorites`, `playlist_tracks`,
+    /// `play_history` and `listening_stats` keep valid foreign keys, and come
+    /// back as soon as a later scan sees the file again.
+    fn migrate_track_availability(&self) -> Result<(), String> {
+        if !self.tracks_has_column("missing")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE tracks ADD COLUMN missing INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.tracks_has_column("missing_since")? {
+            self.conn
+                .execute("ALTER TABLE tracks ADD COLUMN missing_since INTEGER", [])
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute_batch(
+                "DROP INDEX IF EXISTS idx_tracks_missing;
+                 CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing) WHERE missing != 0;",
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn migrate_smart_playlists(&self) -> Result<(), String> {
@@ -225,24 +320,143 @@ impl Database {
         Ok(map)
     }
 
-    pub fn delete_tracks_not_in(&mut self, keep_ids: &[String]) -> Result<usize, String> {
-        if keep_ids.is_empty() {
-            let removed = self
-                .conn
-                .execute("DELETE FROM tracks", [])
+    /// Reconcile the tracks table with the ids one scan saw on disk.
+    ///
+    /// Seen ids go into a temp table (no bound-parameter limit), previously
+    /// missing tracks that are back get restored, and unseen available tracks
+    /// are marked `missing` instead of deleted. Tracks under `unreadable_prefixes`
+    /// stay available. Marking is skipped when the walk found nothing or the
+    /// drop looks like a mass disappearance (see [`prune_refusal`]); restores
+    /// always apply. `allow_large_drop` skips the steep-drop refusal.
+    pub fn reconcile_seen_tracks(
+        &mut self,
+        seen_ids: &[String],
+        unreadable_prefixes: &[String],
+        allow_large_drop: bool,
+    ) -> Result<ReconcileOutcome, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS scan_seen_ids (id TEXT PRIMARY KEY) WITHOUT ROWID;
+             DELETE FROM scan_seen_ids;
+             CREATE TEMP TABLE IF NOT EXISTS scan_protected_prefixes (prefix TEXT PRIMARY KEY) WITHOUT ROWID;
+             DELETE FROM scan_protected_prefixes;",
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO scan_seen_ids (id) VALUES (?1)")
                 .map_err(|e| e.to_string())?;
-            return Ok(removed);
+            for id in seen_ids {
+                insert.execute(params![id]).map_err(|e| e.to_string())?;
+            }
+        }
+        {
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO scan_protected_prefixes (prefix) VALUES (?1)")
+                .map_err(|e| e.to_string())?;
+            for prefix in unreadable_prefixes {
+                insert.execute(params![prefix]).map_err(|e| e.to_string())?;
+            }
         }
 
-        let placeholders = keep_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let sql = format!("DELETE FROM tracks WHERE id NOT IN ({placeholders})");
-        let params: Vec<&dyn rusqlite::ToSql> = keep_ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect();
-        self.conn
-            .execute(&sql, params.as_slice())
-            .map_err(|e| e.to_string())
+        let seen: i64 = tx
+            .query_row("SELECT COUNT(*) FROM scan_seen_ids", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let active_before: i64 = tx
+            .query_row("SELECT COUNT(*) FROM tracks WHERE missing = 0", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let unseen: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tracks t
+                 WHERE t.missing = 0
+                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = t.id)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let protected: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tracks t
+                 WHERE t.missing = 0
+                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = t.id)
+                   AND EXISTS (
+                     SELECT 1 FROM scan_protected_prefixes p
+                     WHERE p.prefix = ''
+                        OR t.id = p.prefix
+                        OR substr(t.id, 1, length(p.prefix) + 1) = p.prefix || '/'
+                   )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let restored = tx
+            .execute(
+                "UPDATE tracks SET missing = 0, missing_since = NULL
+                 WHERE missing != 0 AND id IN (SELECT id FROM scan_seen_ids)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+        let seen = seen.max(0) as usize;
+        let active_before = active_before.max(0) as usize;
+        let unseen = unseen.max(0) as usize;
+        let protected = protected.max(0) as usize;
+        let markable = unseen.saturating_sub(protected);
+        let refused = prune_refusal(seen, active_before, markable, allow_large_drop);
+
+        let marked_missing = if refused.is_none() && markable > 0 {
+            tx.execute(
+                "UPDATE tracks SET missing = 1, missing_since = ?1
+                 WHERE missing = 0
+                   AND NOT EXISTS (SELECT 1 FROM scan_seen_ids s WHERE s.id = tracks.id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM scan_protected_prefixes p
+                     WHERE p.prefix = ''
+                        OR tracks.id = p.prefix
+                        OR substr(tracks.id, 1, length(p.prefix) + 1) = p.prefix || '/'
+                   )",
+                params![now_ms()],
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            0
+        };
+
+        tx.execute("DELETE FROM scan_seen_ids", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM scan_protected_prefixes", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(ReconcileOutcome {
+            seen,
+            active_before,
+            unseen,
+            restored,
+            marked_missing,
+            protected,
+            refused,
+        })
+    }
+
+    /// Playback and queue loads use this so a missing file fails with a clear
+    /// message instead of a decoder error. Stats and `get_track` still see
+    /// missing rows so history stays intact.
+    pub fn ensure_track_available(&self, id: &str) -> Result<(), String> {
+        let missing: i64 = self
+            .conn
+            .query_row(
+                "SELECT missing FROM tracks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Track not found: {id} ({e})"))?;
+        if missing != 0 {
+            return Err("file unavailable".into());
+        }
+        Ok(())
     }
 
     pub fn begin_batch(&mut self) -> Result<(), String> {
@@ -260,7 +474,7 @@ impl Database {
             .conn
             .prepare(
                 "SELECT DISTINCT artist FROM tracks
-                 WHERE artist IS NOT NULL AND TRIM(artist) != ''
+                 WHERE missing = 0 AND artist IS NOT NULL AND TRIM(artist) != ''
                  ORDER BY artist COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
@@ -274,7 +488,7 @@ impl Database {
             .conn
             .prepare(
                 "SELECT DISTINCT album FROM tracks
-                 WHERE album IS NOT NULL AND TRIM(album) != ''
+                 WHERE missing = 0 AND album IS NOT NULL AND TRIM(album) != ''
                  ORDER BY album COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
@@ -288,7 +502,7 @@ impl Database {
             .conn
             .prepare(
                 "SELECT DISTINCT year FROM tracks
-                 WHERE year IS NOT NULL
+                 WHERE missing = 0 AND year IS NOT NULL
                  ORDER BY year DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -300,7 +514,9 @@ impl Database {
 
         let track_count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM tracks WHERE missing = 0", [], |row| {
+                row.get(0)
+            })
             .map_err(|e| e.to_string())?;
 
         Ok(LibraryFacets {
@@ -337,7 +553,9 @@ impl Database {
                     embedded_lyrics = excluded.embedded_lyrics,
                     scanned_at = excluded.scanned_at,
                     replay_gain_track_db = excluded.replay_gain_track_db,
-                    replay_gain_track_peak = excluded.replay_gain_track_peak",
+                    replay_gain_track_peak = excluded.replay_gain_track_peak,
+                    missing = 0,
+                    missing_since = NULL",
                 params![
                     file.id,
                     file.absolute_path,
@@ -398,7 +616,8 @@ impl Database {
             .conn
             .prepare(
                 "SELECT id FROM tracks
-                 WHERE album = ?1
+                 WHERE missing = 0
+                   AND album = ?1
                    AND (
                      (?2 = 1 AND artist = ?3)
                      OR (?2 = 0 AND artist IS NULL)
@@ -429,7 +648,7 @@ impl Database {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{query}%");
+        let pattern = like_contains(query);
         let mut stmt = self
             .conn
             .prepare(
@@ -438,7 +657,9 @@ impl Database {
                         COALESCE(artist, ''),
                         COALESCE(album, '')
                  FROM tracks
-                 WHERE title LIKE ?1 OR artist LIKE ?1 OR album LIKE ?1 OR id LIKE ?1
+                 WHERE missing = 0
+                   AND (title LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\'
+                        OR album LIKE ?1 ESCAPE '\\' OR id LIKE ?1 ESCAPE '\\')
                  ORDER BY title COLLATE NOCASE ASC, id ASC
                  LIMIT 12",
             )
@@ -459,7 +680,7 @@ impl Database {
 
     fn search_playlists(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
         let query = query.trim();
-        let pattern = format!("%{query}%");
+        let pattern = like_contains(query);
         let sql = if query.is_empty() {
             "SELECT id, name FROM playlists
              ORDER BY
@@ -474,7 +695,7 @@ impl Database {
              LIMIT 8"
         } else {
             "SELECT id, name FROM playlists
-             WHERE name LIKE ?1
+             WHERE name LIKE ?1 ESCAPE '\\'
              ORDER BY
                CASE kind
                  WHEN 'weekly_top' THEN 1
@@ -512,7 +733,7 @@ impl Database {
                     CASE WHEN f.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_favorite
              FROM tracks t
              LEFT JOIN favorites f ON f.track_id = t.id
-             WHERE 1=1",
+             WHERE t.missing = 0",
         );
 
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
@@ -536,9 +757,10 @@ impl Database {
             .filter(|q| !q.is_empty())
         {
             sql.push_str(
-                " AND (t.title LIKE ? OR t.artist LIKE ? OR t.album LIKE ? OR t.id LIKE ?)",
+                " AND (t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' \
+                 OR t.album LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')",
             );
-            let pattern = format!("%{query}%");
+            let pattern = like_contains(query);
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
@@ -559,13 +781,14 @@ impl Database {
             "dateAdded" | "date_added" => format!("t.scanned_at {sort_dir}"),
             _ => format!("t.title COLLATE NOCASE {sort_dir}"),
         };
-        sql.push_str(&format!(" ORDER BY {order_by}"));
+        // `t.id` is unique, so equal sort keys still page in a stable order.
+        sql.push_str(&format!(" ORDER BY {order_by}, t.id ASC"));
 
         if let Some(limit) = filter.limit {
-            let limit = limit.max(0) as i64;
+            let limit = limit.max(0);
             sql.push_str(" LIMIT ? OFFSET ?");
             bind.push(limit.into());
-            let offset = filter.offset.unwrap_or(0).max(0) as i64;
+            let offset = filter.offset.unwrap_or(0).max(0);
             bind.push(offset.into());
         }
 
@@ -574,7 +797,7 @@ impl Database {
         fn collect_tracks(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Track>, String> {
             let mut tracks = Vec::new();
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let track_row = map_track_row(&row).map_err(|e| e.to_string())?;
+                let track_row = map_track_row(row).map_err(|e| e.to_string())?;
                 let is_favorite: i32 = row.get(15).map_err(|e| e.to_string())?;
                 tracks.push(row_to_track(track_row, is_favorite != 0));
             }
@@ -606,7 +829,7 @@ impl Database {
     /// query.
     pub fn get_tracks_count(&self, filter: Option<&TrackFilter>) -> Result<usize, String> {
         let filter = filter.cloned().unwrap_or_default();
-        let mut sql = String::from("SELECT COUNT(*) FROM tracks t WHERE 1=1");
+        let mut sql = String::from("SELECT COUNT(*) FROM tracks t WHERE t.missing = 0");
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(artist) = filter.artist.filter(|s| !s.is_empty()) {
             sql.push_str(" AND t.artist = ?");
@@ -627,9 +850,10 @@ impl Database {
             .filter(|q| !q.is_empty())
         {
             sql.push_str(
-                " AND (t.title LIKE ? OR t.artist LIKE ? OR t.album LIKE ? OR t.id LIKE ?)",
+                " AND (t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' \
+                 OR t.album LIKE ? ESCAPE '\\' OR t.id LIKE ? ESCAPE '\\')",
             );
-            let pattern = format!("%{query}%");
+            let pattern = like_contains(query);
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
             bind.push(pattern.clone().into());
@@ -674,6 +898,7 @@ impl Database {
                         t.has_lrc, t.lrc_path, t.embedded_lyrics
                  FROM tracks t
                  INNER JOIN favorites f ON f.track_id = t.id
+                 WHERE t.missing = 0
                  ORDER BY f.added_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -690,9 +915,10 @@ impl Database {
             .conn
             .prepare(
                 "SELECT p.id, p.name, p.created_at, p.updated_at, p.kind,
-                        COUNT(pt.track_id) AS track_count
+                        COUNT(t.id) AS track_count
                  FROM playlists p
                  LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 LEFT JOIN tracks t ON t.id = pt.track_id AND t.missing = 0
                  GROUP BY p.id
                  ORDER BY
                    CASE p.kind
@@ -739,7 +965,7 @@ impl Database {
                         t.has_lrc, t.lrc_path, t.embedded_lyrics
                  FROM tracks t
                  INNER JOIN playlist_tracks pt ON pt.track_id = t.id
-                 WHERE pt.playlist_id = ?1
+                 WHERE pt.playlist_id = ?1 AND t.missing = 0
                  ORDER BY pt.position ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -782,6 +1008,8 @@ impl Database {
         name: &str,
         config: &SmartPlaylistConfig,
     ) -> Result<Playlist, String> {
+        let name = validate_playlist_name(name)?;
+        validate_smart_playlist_config(config)?;
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
@@ -802,7 +1030,7 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Playlist {
             id,
-            name: name.to_string(),
+            name,
             created_at: now,
             updated_at: now,
             track_count: 0,
@@ -817,6 +1045,10 @@ impl Database {
         config: Option<&SmartPlaylistConfig>,
     ) -> Result<Playlist, String> {
         self.ensure_user_playlist(id)?;
+        let name = name.map(validate_playlist_name).transpose()?;
+        if let Some(config) = config {
+            validate_smart_playlist_config(config)?;
+        }
         let now = now_ms();
         let tx = self
             .conn
@@ -862,7 +1094,7 @@ impl Database {
              FROM tracks t
              LEFT JOIN favorites f ON f.track_id = t.id
              LEFT JOIN listening_stats s ON s.track_id = t.id
-             WHERE 1=1",
+             WHERE t.missing = 0",
         );
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -888,7 +1120,7 @@ impl Database {
         sql.push_str(&format!(" ORDER BY {order_by}"));
 
         if let Some(limit) = config.limit {
-            let limit = limit.max(0) as i64;
+            let limit = limit.max(0);
             sql.push_str(" LIMIT ?");
             bind.push(limit.into());
         }
@@ -902,7 +1134,7 @@ impl Database {
         let mut tracks = Vec::new();
         let mut rows = rows;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let track_row = map_track_row(&row).map_err(|e| e.to_string())?;
+            let track_row = map_track_row(row).map_err(|e| e.to_string())?;
             let is_favorite: i32 = row.get(15).map_err(|e| e.to_string())?;
             tracks.push(row_to_track(track_row, is_favorite != 0));
         }
@@ -932,9 +1164,10 @@ impl Database {
         self.conn
             .query_row(
                 "SELECT p.id, p.name, p.created_at, p.updated_at, p.kind,
-                        COUNT(pt.track_id) AS track_count
+                        COUNT(t.id) AS track_count
                  FROM playlists p
                  LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 LEFT JOIN tracks t ON t.id = pt.track_id AND t.missing = 0
                  WHERE p.id = ?1
                  GROUP BY p.id",
                 params![id],
@@ -1167,6 +1400,164 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+const MS_PER_DAY: i64 = 86_400_000;
+const MAX_PLAYLIST_NAME_CHARS: usize = 200;
+const MAX_SMART_RULES: usize = 50;
+const MAX_SMART_RULE_VALUE_CHARS: usize = 500;
+const MAX_SMART_LIMIT: i64 = 100_000;
+const MAX_SMART_WITHIN_DAYS: i64 = 100 * 366;
+const SMART_SORT_KEYS: [&str; 12] = [
+    "title",
+    "artist",
+    "album",
+    "genre",
+    "year",
+    "duration",
+    "playcount",
+    "play_count",
+    "lastplayed",
+    "last_played",
+    "dateadded",
+    "date_added",
+];
+
+/// Escape the SQLite `LIKE` wildcards (`%`, `_`) and the escape character
+/// itself, for use with `LIKE ? ESCAPE '\'`.
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A `LIKE ... ESCAPE '\'` pattern matching `raw` literally anywhere.
+fn like_contains(raw: &str) -> String {
+    format!("%{}%", escape_like(raw))
+}
+
+/// Epoch ms `days` days before `now`, saturating instead of overflowing on
+/// huge or hostile day counts. Negative counts are treated as zero.
+fn within_days_cutoff(now: i64, days: i64) -> i64 {
+    now.saturating_sub(days.max(0).saturating_mul(MS_PER_DAY))
+}
+
+/// Trimmed playlist name, or an error when it is blank or too long.
+fn validate_playlist_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Playlist name cannot be empty".into());
+    }
+    if trimmed.chars().count() > MAX_PLAYLIST_NAME_CHARS {
+        return Err(format!(
+            "Playlist name is too long (max {MAX_PLAYLIST_NAME_CHARS} characters)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Reject a smart playlist config the evaluator cannot honour: unknown
+/// fields or operators, values that do not parse for their field, an unknown
+/// sort, or a limit outside `1..=MAX_SMART_LIMIT`. Blank rule values stay
+/// allowed because the editor saves incomplete rows and evaluation skips them.
+fn validate_smart_playlist_config(config: &SmartPlaylistConfig) -> Result<(), String> {
+    if config.rules.len() > MAX_SMART_RULES {
+        return Err(format!(
+            "Too many smart playlist rules (max {MAX_SMART_RULES})"
+        ));
+    }
+    for (index, rule) in config.rules.iter().enumerate() {
+        validate_smart_rule(rule).map_err(|e| format!("Rule {}: {e}", index + 1))?;
+    }
+    if let Some(sort_by) = &config.sort_by {
+        let key = sort_by.trim().to_ascii_lowercase();
+        if !key.is_empty() && !SMART_SORT_KEYS.contains(&key.as_str()) {
+            return Err(format!("Unknown smart playlist sort: {sort_by:?}"));
+        }
+    }
+    if let Some(sort_order) = &config.sort_order {
+        let order = sort_order.trim();
+        if !order.is_empty()
+            && !order.eq_ignore_ascii_case("asc")
+            && !order.eq_ignore_ascii_case("desc")
+        {
+            return Err(format!("Unknown smart playlist sort order: {sort_order:?}"));
+        }
+    }
+    if let Some(limit) = config.limit {
+        if !(1..=MAX_SMART_LIMIT).contains(&limit) {
+            return Err(format!(
+                "Smart playlist limit must be between 1 and {MAX_SMART_LIMIT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_smart_rule(rule: &crate::models::SmartPlaylistRule) -> Result<(), String> {
+    let field = rule.field.trim().to_ascii_lowercase();
+    let op = rule.op.trim().to_ascii_lowercase();
+    let raw = rule.value.trim();
+
+    if rule.value.chars().count() > MAX_SMART_RULE_VALUE_CHARS {
+        return Err(format!(
+            "value is too long (max {MAX_SMART_RULE_VALUE_CHARS} characters)"
+        ));
+    }
+
+    let ops: &[&str] = match field.as_str() {
+        "title" | "artist" | "album" | "genre" => &[
+            "is",
+            "equals",
+            "contains",
+            "startswith",
+            "starts_with",
+            "endswith",
+            "ends_with",
+        ],
+        "year" | "duration" | "playcount" | "play_count" => {
+            &["is", "equals", "eq", "gt", "lt", "gte", "lte"]
+        }
+        "liked" | "haslyrics" | "has_lyrics" => &["is", "equals"],
+        "lastplayed" | "last_played" => &["withindays", "within_days", "never"],
+        _ => return Err(format!("unknown field {:?}", rule.field)),
+    };
+    if !ops.contains(&op.as_str()) {
+        return Err(format!(
+            "operator {:?} is not valid for {:?}",
+            rule.op, rule.field
+        ));
+    }
+    if raw.is_empty() || op == "never" {
+        return Ok(());
+    }
+
+    match field.as_str() {
+        "year" | "playcount" | "play_count" => raw
+            .parse::<i64>()
+            .map(|_| ())
+            .map_err(|_| format!("{:?} expects a whole number", rule.field)),
+        "duration" => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(()),
+            _ => Err(format!("{:?} expects a number", rule.field)),
+        },
+        "liked" | "haslyrics" | "has_lyrics" => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "false" | "0" | "no" => Ok(()),
+            _ => Err(format!("{:?} expects true or false", rule.field)),
+        },
+        "lastplayed" | "last_played" => match raw.parse::<i64>() {
+            Ok(days) if (0..=MAX_SMART_WITHIN_DAYS).contains(&days) => Ok(()),
+            _ => Err(format!(
+                "days must be a whole number between 0 and {MAX_SMART_WITHIN_DAYS}"
+            )),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// Build the WHERE fragment and bind value for one smart playlist rule.
 /// Returns `None` for an unsupported field/op or a value that does not parse
 /// for the field's type, so the caller can skip it without failing the whole
@@ -1190,15 +1581,15 @@ fn smart_rule_fragment(
     if !text_col.is_empty() {
         let fragment = match op.as_str() {
             "is" | "equals" => format!("{text_col} = ?"),
-            "contains" => format!("{text_col} LIKE ?"),
-            "startswith" | "starts_with" => format!("{text_col} LIKE ?"),
-            "endswith" | "ends_with" => format!("{text_col} LIKE ?"),
+            "contains" | "startswith" | "starts_with" | "endswith" | "ends_with" => {
+                format!("{text_col} LIKE ? ESCAPE '\\'")
+            }
             _ => return None,
         };
         let pattern = match op.as_str() {
-            "contains" => format!("%{raw}%"),
-            "startswith" | "starts_with" => format!("{raw}%"),
-            "endswith" | "ends_with" => format!("%{raw}"),
+            "contains" => like_contains(raw),
+            "startswith" | "starts_with" => format!("{}%", escape_like(raw)),
+            "endswith" | "ends_with" => format!("%{}", escape_like(raw)),
             _ => raw.to_string(),
         };
         return Some((fragment, Some(Value::Text(pattern))));
@@ -1263,7 +1654,7 @@ fn smart_rule_fragment(
         "lastplayed" | "last_played" => match op.as_str() {
             "withindays" | "within_days" => {
                 let days: i64 = raw.parse().ok()?;
-                let cutoff = now_ms() - days * 86_400_000;
+                let cutoff = within_days_cutoff(now_ms(), days);
                 Some((
                     "s.last_played_at IS NOT NULL AND s.last_played_at >= ?".to_string(),
                     Some(Value::Integer(cutoff)),
@@ -1296,7 +1687,7 @@ fn smart_order_by(sort_by: Option<&str>, sort_order: Option<&str>) -> String {
         Some("dateadded") | Some("date_added") => "t.scanned_at",
         _ => "t.title COLLATE NOCASE",
     };
-    format!("{col} {sort_dir}")
+    format!("{col} {sort_dir}, t.id ASC")
 }
 
 #[cfg(test)]
@@ -1684,6 +2075,549 @@ mod tests {
         assert!(db.get_resume_state().unwrap().is_none());
         assert!(db.get_track("song.flac").unwrap().is_favorite);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scan_file(id: &str) -> ScannedFile {
+        ScannedFile {
+            id: id.into(),
+            relative_path: id.into(),
+            absolute_path: format!("/music/{id}"),
+            extension: "flac".into(),
+            file_size: 1,
+            modified_ms: 1,
+            has_lrc: false,
+            lrc_path: None,
+        }
+    }
+
+    fn open_test_db() -> Database {
+        let dir = std::env::temp_dir().join(format!("brook-db-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Database::open(&dir.join("test.db")).unwrap()
+    }
+
+    fn seed_tracks(db: &mut Database, ids: &[String]) {
+        db.begin_batch().unwrap();
+        for id in ids {
+            db.upsert_track(&scan_file(id), &TrackMetadata::default())
+                .unwrap();
+        }
+        db.commit_batch().unwrap();
+    }
+
+    fn ids(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i:06}.flac")).collect()
+    }
+
+    fn missing_flag(db: &Database, id: &str) -> i64 {
+        db.conn
+            .query_row(
+                "SELECT missing FROM tracks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn count(db: &Database, sql: &str) -> i64 {
+        db.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Favorite, playlist entry, play history and stats for one track.
+    fn attach_user_data(db: &Database, track_id: &str) {
+        db.toggle_favorite(track_id).unwrap();
+        let playlist = db.create_playlist("Mix").unwrap();
+        db.add_to_playlist(&playlist.id, track_id).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO play_history (track_id, played_at, duration_listened, completed)
+                 VALUES (?1, 1, 30.0, 1)",
+                params![track_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO listening_stats (track_id, play_count, total_secs, full_listens)
+                 VALUES (?1, 1, 30.0, 1)",
+                params![track_id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn migration_adds_missing_columns_idempotently() {
+        let dir = std::env::temp_dir().join(format!("brook-db-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        drop(Database::open(&path).unwrap());
+        let db = Database::open(&path).unwrap();
+        assert!(db.tracks_has_column("missing").unwrap());
+        assert!(db.tracks_has_column("missing_since").unwrap());
+    }
+
+    #[test]
+    fn unseen_played_track_is_marked_missing_without_fk_failure() {
+        let mut db = open_test_db();
+        let all = ids("t", 4);
+        seed_tracks(&mut db, &all);
+        attach_user_data(&db, &all[0]);
+
+        let outcome = db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.marked_missing, 1);
+        assert_eq!(missing_flag(&db, &all[0]), 1);
+
+        // User data survives and the track is hidden from library views.
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM favorites"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM playlist_tracks"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM play_history"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM listening_stats"), 1);
+        assert_eq!(db.get_tracks(None).unwrap().len(), 3);
+        assert_eq!(db.get_tracks_count(None).unwrap(), 3);
+        assert_eq!(db.get_library_facets().unwrap().track_count, 3);
+        assert!(db.get_favorites().unwrap().is_empty());
+        let playlist = &db.get_playlists().unwrap()[0];
+        assert_eq!(playlist.track_count, 0);
+        assert!(db.get_playlist_tracks(&playlist.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn returning_file_restores_track_and_its_user_data() {
+        let mut db = open_test_db();
+        let all = ids("t", 4);
+        seed_tracks(&mut db, &all);
+        attach_user_data(&db, &all[0]);
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
+
+        // Unchanged file comes back: the scan skips the upsert, reconcile restores it.
+        let outcome = db.reconcile_seen_tracks(&all, &[], false).unwrap();
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(missing_flag(&db, &all[0]), 0);
+        assert_eq!(db.get_favorites().unwrap().len(), 1);
+
+        // Changed file comes back through upsert, which also clears the flag.
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
+        db.upsert_track(&scan_file(&all[0]), &TrackMetadata::default())
+            .unwrap();
+        assert_eq!(missing_flag(&db, &all[0]), 0);
+    }
+
+    #[test]
+    fn empty_walk_refuses_to_mark_anything_missing() {
+        let mut db = open_test_db();
+        let all = ids("t", 3);
+        seed_tracks(&mut db, &all);
+        attach_user_data(&db, &all[0]);
+
+        let outcome = db.reconcile_seen_tracks(&[], &[], false).unwrap();
+        assert_eq!(outcome.refused, Some(PruneRefusal::EmptyWalk));
+        assert_eq!(outcome.marked_missing, 0);
+        assert_eq!(db.get_tracks_count(None).unwrap(), 3);
+        assert_eq!(db.get_favorites().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_walk_on_empty_library_is_not_an_error() {
+        let mut db = open_test_db();
+        let outcome = db.reconcile_seen_tracks(&[], &[], false).unwrap();
+        assert_eq!(outcome.refused, None);
+    }
+
+    #[test]
+    fn unreadable_prefix_protects_only_that_subtree_and_still_restores() {
+        let mut db = open_test_db();
+        let all = ids("t", 4);
+        seed_tracks(&mut db, &all);
+        db.reconcile_seen_tracks(&all[1..], &[], false).unwrap();
+        assert_eq!(missing_flag(&db, &all[0]), 1);
+
+        let outcome = db
+            .reconcile_seen_tracks(&all[..2], &[all[2].clone()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(missing_flag(&db, &all[0]), 0);
+        assert_eq!(missing_flag(&db, &all[2]), 0);
+        assert_eq!(missing_flag(&db, &all[3]), 1);
+    }
+
+    #[test]
+    fn steep_drop_refuses_and_small_drop_proceeds() {
+        let mut db = open_test_db();
+        let all = ids("t", 20);
+        seed_tracks(&mut db, &all);
+
+        let outcome = db.reconcile_seen_tracks(&all[..9], &[], false).unwrap();
+        assert_eq!(outcome.refused, Some(PruneRefusal::SteepDrop));
+        assert_eq!(outcome.unseen, 11);
+        assert_eq!(db.get_tracks_count(None).unwrap(), 20);
+
+        let outcome = db.reconcile_seen_tracks(&all[..10], &[], false).unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.marked_missing, 10);
+        assert_eq!(db.get_tracks_count(None).unwrap(), 10);
+    }
+
+    #[test]
+    fn prune_refusal_thresholds() {
+        assert_eq!(prune_refusal(5, 5, 0, false), None);
+        assert_eq!(prune_refusal(0, 3, 3, false), Some(PruneRefusal::EmptyWalk));
+        assert_eq!(prune_refusal(1, 3, 2, false), None);
+        assert_eq!(prune_refusal(4, 9, 5, false), None);
+        assert_eq!(prune_refusal(5, 10, 5, false), None);
+        assert_eq!(
+            prune_refusal(4, 10, 6, false),
+            Some(PruneRefusal::SteepDrop)
+        );
+        assert_eq!(prune_refusal(4, 10, 6, true), None);
+    }
+
+    #[test]
+    fn reconcile_handles_more_ids_than_sqlite_bind_limit() {
+        let mut db = open_test_db();
+        let all = ids("t", 40_000);
+        seed_tracks(&mut db, &all);
+
+        let outcome = db.reconcile_seen_tracks(&all[100..], &[], false).unwrap();
+        assert_eq!(outcome.seen, 39_900);
+        assert_eq!(outcome.marked_missing, 100);
+        assert_eq!(db.get_tracks_count(None).unwrap(), 39_900);
+        assert_eq!(missing_flag(&db, &all[0]), 1);
+        assert_eq!(missing_flag(&db, &all[100]), 0);
+    }
+
+    #[test]
+    fn unreadable_lost_found_protects_only_tracks_under_it() {
+        let mut db = open_test_db();
+        seed_tracks(
+            &mut db,
+            &[
+                "lost+found/hidden.flac".into(),
+                "album/keep.flac".into(),
+                "album/gone.flac".into(),
+            ],
+        );
+
+        let outcome = db
+            .reconcile_seen_tracks(&["album/keep.flac".into()], &["lost+found".into()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.protected, 1);
+        assert_eq!(outcome.marked_missing, 1);
+        assert_eq!(missing_flag(&db, "lost+found/hidden.flac"), 0);
+        assert_eq!(missing_flag(&db, "album/keep.flac"), 0);
+        assert_eq!(missing_flag(&db, "album/gone.flac"), 1);
+    }
+
+    #[test]
+    fn unreadable_prefix_does_not_protect_sibling_with_shared_stem() {
+        let mut db = open_test_db();
+        seed_tracks(
+            &mut db,
+            &[
+                "a/track.flac".into(),
+                "ab/track.flac".into(),
+                "keep.flac".into(),
+            ],
+        );
+
+        let outcome = db
+            .reconcile_seen_tracks(&["keep.flac".into()], &["a".into()], false)
+            .unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(missing_flag(&db, "a/track.flac"), 0);
+        assert_eq!(missing_flag(&db, "ab/track.flac"), 1);
+        assert!(!track_id_under_prefix("ab/track.flac", "a"));
+        assert!(track_id_under_prefix("a/track.flac", "a"));
+        assert!(track_id_under_prefix("a", "a"));
+    }
+
+    #[test]
+    fn large_drop_override_marks_missing_and_keeps_user_data() {
+        let mut db = open_test_db();
+        let all = ids("t", 20);
+        seed_tracks(&mut db, &all);
+        attach_user_data(&db, &all[19]);
+
+        let refused = db.reconcile_seen_tracks(&all[..9], &[], false).unwrap();
+        assert_eq!(refused.refused, Some(PruneRefusal::SteepDrop));
+        assert_eq!(missing_flag(&db, &all[19]), 0);
+
+        let outcome = db.reconcile_seen_tracks(&all[..9], &[], true).unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.marked_missing, 11);
+        assert_eq!(missing_flag(&db, &all[19]), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM favorites"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM playlist_tracks"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM play_history"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM listening_stats"), 1);
+        assert!(db
+            .ensure_track_available(&all[19])
+            .unwrap_err()
+            .contains("file unavailable"));
+        db.ensure_track_available(&all[0]).unwrap();
+    }
+
+    fn temp_db() -> (std::path::PathBuf, Database) {
+        let dir = std::env::temp_dir().join(format!("brook-db-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        (dir, db)
+    }
+
+    fn insert_track(db: &mut Database, id: &str, title: &str, artist: Option<&str>) {
+        let file = ScannedFile {
+            id: id.into(),
+            relative_path: id.into(),
+            absolute_path: format!("/music/{id}"),
+            extension: "flac".into(),
+            file_size: 1,
+            modified_ms: 1,
+            has_lrc: false,
+            lrc_path: None,
+        };
+        let meta = TrackMetadata {
+            title: Some(title.into()),
+            artist: artist.map(Into::into),
+            album: None,
+            genre: None,
+            year: None,
+            duration_secs: None,
+            embedded_lyrics: None,
+            replay_gain_track_db: None,
+            replay_gain_track_peak: None,
+        };
+        db.upsert_track(&file, &meta).unwrap();
+    }
+
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("plain"), "plain");
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("c:\\x"), "c:\\\\x");
+        assert_eq!(like_contains("_%"), "%\\_\\%%");
+    }
+
+    #[test]
+    fn track_search_treats_wildcards_literally() {
+        use crate::models::TrackFilter;
+
+        let (dir, mut db) = temp_db();
+        insert_track(&mut db, "a.flac", "100% Pure", None);
+        insert_track(&mut db, "b.flac", "1000 Pure", None);
+        insert_track(&mut db, "c.flac", "snake_case", None);
+        insert_track(&mut db, "d.flac", "snakeXcase", None);
+        insert_track(&mut db, "e.flac", "back\\slash", None);
+
+        let search = |q: &str| {
+            let filter = TrackFilter {
+                query: Some(q.into()),
+                ..Default::default()
+            };
+            let ids: Vec<String> = db
+                .get_tracks(Some(&filter))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(db.get_tracks_count(Some(&filter)).unwrap(), ids.len());
+            ids
+        };
+        assert_eq!(search("100%"), vec!["a.flac"]);
+        assert_eq!(search("e_c"), vec!["c.flac"]);
+        assert_eq!(search("k\\s"), vec!["e.flac"]);
+
+        let hits: serde_json::Value =
+            serde_json::from_str(&db.search_library_json("_c").unwrap()).unwrap();
+        let tracks = hits["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["id"], "c.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_text_rules_treat_wildcards_literally() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let (dir, mut db) = temp_db();
+        insert_track(&mut db, "a.flac", "a", Some("50% Off"));
+        insert_track(&mut db, "b.flac", "b", Some("50 Cent"));
+        let config = SmartPlaylistConfig {
+            rules: vec![SmartPlaylistRule {
+                field: "artist".into(),
+                op: "startsWith".into(),
+                value: "50%".into(),
+            }],
+            ..Default::default()
+        };
+        let tracks = db.evaluate_smart_playlist(&config).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "a.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_tracks_breaks_sort_ties_by_id_for_stable_pages() {
+        use crate::models::TrackFilter;
+
+        let (dir, mut db) = temp_db();
+        for id in ["d.flac", "b.flac", "a.flac", "c.flac", "e.flac"] {
+            insert_track(&mut db, id, "Same Title", None);
+        }
+        let page = |offset: i64, order: &str| {
+            let filter = TrackFilter {
+                sort_order: Some(order.into()),
+                limit: Some(2),
+                offset: Some(offset),
+                ..Default::default()
+            };
+            db.get_tracks(Some(&filter))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        let mut all = Vec::new();
+        for offset in [0, 2, 4] {
+            all.extend(page(offset, "asc"));
+        }
+        assert_eq!(all, vec!["a.flac", "b.flac", "c.flac", "d.flac", "e.flac"]);
+        assert_eq!(page(0, "desc"), vec!["a.flac", "b.flac"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn within_days_cutoff_saturates_instead_of_overflowing() {
+        let now = 1_766_000_000_000;
+        assert_eq!(within_days_cutoff(now, 1), now - MS_PER_DAY);
+        assert_eq!(within_days_cutoff(now, 0), now);
+        assert_eq!(within_days_cutoff(now, -5), now);
+        assert_eq!(within_days_cutoff(now, i64::MAX), now - i64::MAX);
+        assert_eq!(within_days_cutoff(i64::MIN, 1), i64::MIN);
+
+        let rule = crate::models::SmartPlaylistRule {
+            field: "lastPlayed".into(),
+            op: "withinDays".into(),
+            value: i64::MAX.to_string(),
+        };
+        assert!(smart_rule_fragment(&rule).is_some());
+    }
+
+    #[test]
+    fn smart_playlist_validation_rejects_bad_input() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let rule = |field: &str, op: &str, value: &str| SmartPlaylistRule {
+            field: field.into(),
+            op: op.into(),
+            value: value.into(),
+        };
+        let config = |rules: Vec<SmartPlaylistRule>| SmartPlaylistConfig {
+            rules,
+            ..Default::default()
+        };
+
+        assert_eq!(validate_playlist_name("  Mix  ").unwrap(), "Mix");
+        assert!(validate_playlist_name("   ").is_err());
+        assert!(validate_playlist_name(&"x".repeat(MAX_PLAYLIST_NAME_CHARS + 1)).is_err());
+
+        // Everything the editor can produce is accepted, including blank rows.
+        let editor = config(vec![
+            rule("artist", "contains", ""),
+            rule("title", "startsWith", "Intro"),
+            rule("year", "gte", "1999"),
+            rule("duration", "lt", "240.5"),
+            rule("playCount", "eq", "3"),
+            rule("liked", "is", "true"),
+            rule("hasLyrics", "is", "false"),
+            rule("lastPlayed", "withinDays", "30"),
+            rule("lastPlayed", "never", ""),
+            rule("year", "eq", ""),
+        ]);
+        assert!(validate_smart_playlist_config(&editor).is_ok());
+        let sorted = SmartPlaylistConfig {
+            sort_by: Some("playCount".into()),
+            sort_order: Some("desc".into()),
+            limit: Some(25),
+            ..editor.clone()
+        };
+        assert!(validate_smart_playlist_config(&sorted).is_ok());
+
+        for bad in [
+            rule("bitrate", "is", "320"),
+            rule("artist", "gt", "a"),
+            rule("year", "contains", "19"),
+            rule("year", "eq", "nineteen"),
+            rule("duration", "gt", "NaN"),
+            rule("liked", "is", "maybe"),
+            rule("lastPlayed", "withinDays", "-1"),
+            rule("lastPlayed", "withinDays", "9223372036854775807"),
+            rule("title", "is", &"x".repeat(MAX_SMART_RULE_VALUE_CHARS + 1)),
+        ] {
+            assert!(
+                validate_smart_playlist_config(&config(vec![bad.clone()])).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+
+        let too_many = config(vec![rule("artist", "contains", "a"); MAX_SMART_RULES + 1]);
+        assert!(validate_smart_playlist_config(&too_many).is_err());
+        for (sort_by, sort_order, limit) in [
+            (Some("bitrate"), None, None),
+            (None, Some("sideways"), None),
+            (None, None, Some(0)),
+            (None, None, Some(-1)),
+            (None, None, Some(MAX_SMART_LIMIT + 1)),
+        ] {
+            let bad = SmartPlaylistConfig {
+                rules: Vec::new(),
+                sort_by: sort_by.map(Into::into),
+                sort_order: sort_order.map(Into::into),
+                limit,
+            };
+            assert!(
+                validate_smart_playlist_config(&bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_smart_playlist_validates_and_trims_name() {
+        use crate::models::{SmartPlaylistConfig, SmartPlaylistRule};
+
+        let (dir, db) = temp_db();
+        let created = db
+            .create_smart_playlist("  Recent  ", &SmartPlaylistConfig::default())
+            .unwrap();
+        assert_eq!(created.name, "Recent");
+        assert!(db
+            .create_smart_playlist(" ", &SmartPlaylistConfig::default())
+            .is_err());
+
+        assert!(db
+            .update_smart_playlist(&created.id, Some("  "), None)
+            .is_err());
+        let bad = SmartPlaylistConfig {
+            rules: vec![SmartPlaylistRule {
+                field: "nope".into(),
+                op: "is".into(),
+                value: "x".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(db
+            .update_smart_playlist(&created.id, None, Some(&bad))
+            .is_err());
+        // A rejected update leaves the stored playlist untouched.
+        assert_eq!(db.get_playlist_by_id(&created.id).unwrap().name, "Recent");
+
+        let renamed = db
+            .update_smart_playlist(&created.id, Some("  Fresh  "), None)
+            .unwrap();
+        assert_eq!(renamed.name, "Fresh");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
