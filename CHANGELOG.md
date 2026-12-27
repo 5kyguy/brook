@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The app icon, favicon, and in-app mark use the 16×16 Brook pixel icon. Unused copies of the old geometric mark under `frontend/public/assets/` are removed. The mark keeps its dark pixels. In the app it sits on a faint white plate so it reads on the dark surfaces.
+
 ### Accessibility
 
 - Track rows, playlist cards, favorites cards, queue rows, and the track context menu work from the keyboard with Enter, Space, and arrow keys

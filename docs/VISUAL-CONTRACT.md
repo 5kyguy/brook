@@ -16,7 +16,7 @@ Brook only derives against the dark surfaces `#0A0A0A`, `#121212`, and `#1A1A1A`
 - Accent roles from the shared derivation: source, text, border, control, on-control, and RGB.
 - Newsreader for titles and Manrope for UI text, vendored under `frontend/public/fonts/` with their SIL OFL 1.1 licenses. Inter is no longer loaded.
 - Dense music layout: 4px spacing, 4px controls, 8px dialogs, square library cards, circular playback buttons, 40px inputs, 90px player bar. Do not shrink playback labels to the portfolio's 10px meta style.
-- Existing Brook mark (`backend/app-icon.png` and `backend/icons/`). Do not redraw it.
+- Existing Brook mark (`backend/brook-icon.png`, scaled into `backend/app-icon.png` and `backend/icons/`). Do not redraw it. Opaque pixels stay the source ink. In the app the mark sits on a faint white plate (`rgb(255 255 255 / 0.72)`) so those dark pixels read on `#0A0A0A`, `#121212`, and `#1A1A1A`.
 
 Brook does not implement the portfolio light palette.
 

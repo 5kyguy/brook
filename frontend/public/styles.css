@@ -959,20 +959,37 @@ ul {
 }
 
 .sidebar-logo .app-logo,
-.about-mark {
+.about-mark,
+img[src$="appicon.png"] {
     image-rendering: pixelated;
-    background: transparent;
+    /* Faint white plate. The mark's pixels stay the source ink. */
+    background-color: rgb(255 255 255 / 0.72);
     flex-shrink: 0;
+}
+
+/* Placeholder mark sits inside the cover well, not cropped to its edges. */
+img.cover[src$="appicon.png"],
+img.card-image[src$="appicon.png"],
+img.track-item-cover[src$="appicon.png"],
+#fullscreen-cover-image[src$="appicon.png"] {
+    object-fit: contain;
+    padding: 18%;
+    box-sizing: border-box;
+    background-color: rgb(255 255 255 / 0.72);
 }
 
 .sidebar-logo .app-logo {
     width: 32px;
     height: 32px;
+    padding: 3px;
+    box-sizing: border-box;
 }
 
 .about-mark {
     width: 64px;
     height: 64px;
+    padding: 6px;
+    box-sizing: border-box;
     margin-bottom: 1rem;
 }
 
@@ -8248,4 +8265,11 @@ button.modal-option {
     .player-controls .buttons .play-pause-btn:hover {
         transform: none;
     }
+}
+
+#fullscreen-cover-overlay #fullscreen-cover-image[src$="appicon.png"] {
+    object-fit: contain;
+    padding: 18%;
+    box-sizing: border-box;
+    background-color: rgb(255 255 255 / 0.72);
 }
