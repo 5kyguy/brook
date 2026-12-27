@@ -23,12 +23,12 @@ The installer reads these environment variables:
 
 | Variable | Default | Effect |
 | -------- | ------- | ------ |
-| `BROOK_VERSION` | `latest` | Release tag to install, for example `v0.1.4` |
+| `BROOK_VERSION` | `latest` | Release tag to install, for example `v0.1.5` |
 | `BROOK_INSTALL_DIR` | `~/Applications` | Directory for the AppImage |
 | `BROOK_VERIFY` | `1` | Checks the AppImage against the release `SHA256SUMS`; the install stops if the file is missing or does not match. Set to `0` to skip the check (not recommended) |
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/5kyguy/brook/main/scripts/install.sh | BROOK_VERSION=v0.1.4 BROOK_VERIFY=1 bash
+curl -fsSL https://raw.githubusercontent.com/5kyguy/brook/main/scripts/install.sh | BROOK_VERSION=v0.1.5 BROOK_VERIFY=1 bash
 ```
 
 ## Command line
