@@ -3,7 +3,7 @@ Linux AppImage for x86_64.
 **Install**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/5kyguy/brook/main/scripts/install.sh | bash
+curl -fsSL https://skyguy.dev/brook/install | bash
 ```
 
 Pin a version with `BROOK_VERSION={{TAG}}`.

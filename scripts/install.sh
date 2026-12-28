@@ -2,7 +2,7 @@
 # Install Brook from GitHub Releases (Linux x86_64 AppImage).
 #
 # Usage:
-#   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/5kyguy/brook/main/scripts/install.sh | bash
+#   curl --proto '=https' --tlsv1.2 -fsSL https://skyguy.dev/brook/install | bash
 #   BROOK_VERSION=v0.1.0 bash scripts/install.sh
 #   BROOK_INSTALL_DIR=~/Applications bash scripts/install.sh
 #
@@ -327,7 +327,7 @@ main() {
 
   write_desktop_entry "${bin_dir}/brook" "${desktop_dir}/brook.desktop"
 
-  if ! echo ":${PATH}:" | grep -qF ":${bin_dir}:"; then
+  if ! grep -qF -- ":${bin_dir}:" <<<":${PATH}:"; then
     echo
     echo "Add ${bin_dir} to your PATH, for example:"
     echo "  export PATH=\"${bin_dir}:\$PATH\""
